@@ -86,7 +86,8 @@ enum Preview {
                     store.view.instant.free = 100_000_000
                     save(PasswordSheet(store: store, to: to, name: "Oma Erna", more: "") { _ in }.background(.background), dark: dark, to: path)
                 } else {
-                    save(view, dark: dark, to: path)
+                    // Das Feld zum Aufladen geht danach auch zu, wie nach jedem Auftrag. Daran stürzte die App bis 0.8.3 ab.
+                    save(view, dark: dark, to: path) { store.shift = nil }
                 }
             }
         }
@@ -135,7 +136,7 @@ enum Preview {
         return last?.cgImage(forProposedRect: nil, context: nil, hints: nil)
     }
 
-    private static func save(_ view: some View, dark: Bool, to path: String) {
+    private static func save(_ view: some View, dark: Bool, to path: String, then: () -> Void = {}) {
         let host = NSHostingView(rootView: view)
         host.frame = CGRect(x: 0, y: 0, width: 940, height: 660)
         let window = NSWindow(contentRect: host.frame, styleMask: [.borderless], backing: .buffered, defer: false)
@@ -151,6 +152,9 @@ enum Preview {
         } catch {
             print(error)
         }
+        then()
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         window.close()
     }
 }

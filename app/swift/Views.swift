@@ -364,7 +364,10 @@ private struct Sides: View {
                 }
             }
             .fixedSize()
-            if let shift = Binding($store.shift), run.next == nil { ShiftPanel(store: store, shift: shift) }
+            // Geht das Feld zu, liest SwiftUI es noch einmal. `Binding($store.shift)` beendete dabei die App.
+            if let shift = store.shift, run.next == nil {
+                ShiftPanel(store: store, shift: Binding(get: { store.shift ?? shift }, set: { if store.shift != nil { store.shift = $0 } }))
+            }
         }
     }
 

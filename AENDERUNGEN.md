@@ -2,6 +2,11 @@
 
 Alle Versionen laufen im Testnetz. Coins haben keinen Wert.
 
+## 0.8.4
+
+- **Behoben:** Die Mac-App beendete sich, sobald das Feld zum Aufladen oder Auszahlen zuging, also nach einem Auftrag oder nach „Abbrechen“
+- Nur für die Mac-App. Alle anderen müssen nichts tun
+
 ## 0.8.3
 
 - **Aufladen und Auszahlen geht jetzt, auch wenn noch etwas unterwegs ist.** Der nächste Auftrag wird vorgemerkt und beginnt von selbst,

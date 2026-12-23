@@ -2351,7 +2351,7 @@ dependencies = [
 
 [[package]]
 name = "marbles"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "argon2",
  "bip39",
@@ -2375,7 +2375,7 @@ dependencies = [
 
 [[package]]
 name = "marbles-tor"
-version = "0.8.3"
+version = "0.8.4"
 dependencies = [
  "arti-client",
  "futures",
