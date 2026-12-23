@@ -218,8 +218,8 @@ fn vault_and_marble_run_in_the_terminal() {
     show(full, Some(KeyCode::Char('o')), &["Marble Run aufladen", "höchstens 25", "Wie viele"]);
     show(full, Some(KeyCode::Char('p')), &["In den Tresor auszahlen", "Leer heißt alles"]);
     show("instant locked 0 0 0 0 0\nrun 24230000000 0 0 up 0 0 0 - 0\nsays x", Some(KeyCode::Char('i')), &["gehen kleine Beträge", "entsperren"]);
-    let moving = "instant opening 0 5 0 0 0\nrun 100 0 500000000 up 4 10 0 - 0\nsays Gleich kannst du damit bezahlen.\nroad 5,00 Marbles unterwegs zu Marble Run, noch etwa 4 Blöcke\nnote failed 0 Das ging gerade nicht";
-    show(moving, None, &["●", "noch etwa 4 Blöcke", "Das ging gerade nicht", "verstanden"]);
+    let moving = "instant opening 0 5 0 0 0\nrun 24230000000 0 500000000 up 4 10 0 - 0\nclock Fertig in etwa 4 Minuten.\nsays Gleich kannst du damit bezahlen.\nroad 5,00 Marbles unterwegs zu Marble Run, noch etwa 4 Blöcke\nnote failed 0 Das ging gerade nicht";
+    show(moving, None, &["●", "Tresor 242,30", "◷ 5,00", "Fertig in etwa 4 Minuten", "noch etwa 4 Blöcke", "Das ging gerade nicht", "verstanden"]);
     // Aus der Menge wird ein Befehl, der nach dem Passwort fragt.
     let mut ask = |key: char, amount: &str| {
         a.app.view = View::parse(&format!("{base}{full}"));
@@ -296,7 +296,7 @@ impl Test {
 #[test]
 fn amounts_are_readable() {
     let coin = crate::params::COIN;
-    for (units, text) in [(0, "0,00"), (1, "0,00000001"), (coin * 3 / 2, "1,50"), (1_234_567 * coin + 12_300_000, "1.234.567,123")] {
+    for (units, text) in [(0, "0,00"), (1, "0,00000001"), (coin * 3 / 2, "1,50"), (1_234_567 * coin + 12_300_000, "1.234.567,1230")] {
         assert_eq!(draw::pretty(units), text);
     }
     assert_eq!(words::typed_amount(&plain(123)), Ok(123));

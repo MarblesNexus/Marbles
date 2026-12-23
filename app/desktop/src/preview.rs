@@ -113,6 +113,8 @@ impl eframe::App for Preview {
             let mut text = format!("instant {state} {inside} 0 0 1200000000 100000000\nrun {vault} {inside} {moving} up 4 10 0 - 1550000000\nsays {says}");
             if moving > 0 {
                 text += &format!("\nroad {}", words::run_road(moving, false, 4));
+                let clock = words::run_clock(0, moving, moving, Some(([vault, moving], [4, 4])));
+                text += &clock.iter().map(|line| format!("\nclock {line}")).collect::<String>();
             }
             if let Some((units, about)) = words::run_note("manual", inside).filter(|_| name == "run-note") {
                 text += &format!("\nnote manual {units} {about}");
@@ -131,6 +133,7 @@ impl eframe::App for Preview {
             if name.starts_with("run-") || matches!(name, "offer" | "order") {
                 w.view.hints.clear();
             }
+            w.clock = name == "run-moving";
             w.shift = match name {
                 "run-load" => Some(Move::new(false, 10_00000000, false)),
                 "run-unload" => Some(Move::new(true, inside, false)),

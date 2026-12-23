@@ -2645,6 +2645,8 @@ mod direct;
 mod dust;
 #[path = "instant/padded.rs"]
 mod padded;
+#[path = "instant/while_moving.rs"]
+mod while_moving;
 
 /// „Beschleunigen“ gibt einer Zahlung eine neue Kennung. Eine Einzahlung wäre danach für den Kanal verschwunden, und das
 /// Geld läge auf einer Adresse, die nur beide gemeinsam leeren können.

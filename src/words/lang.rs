@@ -309,7 +309,7 @@ fn view_line(line: &str) -> String {
     let words = match line.split(' ').next() {
         Some("hint") => 3,
         Some("wait") => 6,
-        Some("says" | "road") => 1,
+        Some("says" | "road" | "clock") => 1,
         Some("note" | "order") => 3,
         Some("entry") => 8,
         _ => return line.into(),

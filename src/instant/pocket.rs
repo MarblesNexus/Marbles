@@ -284,7 +284,8 @@ impl Run<'_> {
     }
 
     /// Für die Anzeige: `GUTHABEN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS`. Während ein Auftrag läuft, gibt es
-    /// alte und neue Kanäle nebeneinander. Das soll niemand sehen, sondern nur, was er bestellt hat.
+    /// alte und neue Kanäle nebeneinander. Das soll niemand sehen, sondern nur, was er bestellt hat. Ist etwas unterwegs,
+    /// folgt `after GUTHABEN FRÜHESTENS SPÄTESTENS`: So viel liegt am Ende hier, und in so vielen Blöcken ist es so weit.
     pub(super) fn show(&self, [opening, closing]: [u64; 2]) -> String {
         let order = self.pocket.plan.and_then(|p| p.order);
         let live = || self.entries.iter().filter(|e| !e.closed && !e.gone && e.over.is_none());
@@ -295,14 +296,30 @@ impl Run<'_> {
         let alone = live().filter(|e| e.leaving).map(|e| e.due.map_or(delay, |due| (due + 1).saturating_sub(self.clock))).max();
         let inside: u64 = live().filter(|e| e.is_open() || e.is_moving()).map(Entry::own).sum();
         let (mut inside, mut moving, mut down) = (inside, opening + closing, closing > 0);
+        let roots = self.roots();
+        let root = |i: usize| &self.entries[roots[i].unwrap_or(i)];
+        // Beim Nachladen ersetzt der neue Kanal, was beim selben Vermittler schon liegt.
+        let renewed: Vec<_> = live().filter(|e| e.is_pocket() && !e.funded).filter_map(|e| e.print).collect();
+        let stays = |i: &usize| {
+            let e = &self.entries[*i];
+            !e.closed && !e.gone && e.over.is_none() && (e.is_open() || e.is_moving()) && root(*i).print.is_none_or(|p| !renewed.contains(&p))
+        };
+        let mut after = opening + (0..self.entries.len()).filter(stays).map(|i| self.entries[i].own()).sum::<u64>();
+        let is_old = |e: &&Entry| e.is_pocket() && e.funded && order.is_none_or(|o| e.born <= o.since);
+        let has_old = live().any(|e| is_old(&e) && (order.is_some() || e.print.is_some_and(|p| renewed.contains(&p))));
         let (mut left, mut whole) = match (new, alone) {
             (Some(left), _) => (left, FREE_REORG),
             (_, Some(left)) => (left.min(delay), delay),
             _ => (1, 2),
         };
+        // Der alte Kanal schließt, sobald über den neuen auch etwas ankommen kann, spätestens nach der Zeit in `swap`.
+        let latest = |born: u64| (born + 3 * FREE_REORG + 2).saturating_sub(self.height);
+        let mut span = match new {
+            Some(left) if has_old => [left + 2, latest(live().filter(|e| e.is_pocket() && !e.funded && e.born > 0).map(|e| e.born).max().unwrap_or(self.height + 1))],
+            _ => [left, left],
+        };
         if let Some(o) = order {
-            let roots = self.roots();
-            let born = |i: usize| self.entries[roots[i].unwrap_or(i)].born;
+            let born = |i: usize| root(i).born;
             let of = |fresh: bool| (0..self.entries.len()).filter(|i| self.entries[*i].is_open() && (born(*i) > o.since) == fresh).map(|i| self.entries[i].sides()[0]).sum::<u64>();
             let (fresh, old) = (of(true), of(false));
             inside = match (old, o.down) {
@@ -311,6 +328,17 @@ impl Run<'_> {
                 (_, false) => old,
             };
             (moving, down) = (o.step, o.down);
+            let plan = self.pocket.plan.unwrap_or_default().amount;
+            // Die Reserve beim zweiten Vermittler kommt erst nach dem großen Teil.
+            let places = self.entries.iter().filter(|e| e.is_pocket() && (!e.funded || e.born > o.since)).count();
+            let reserve = if places < 2 { targets(plan, self.pocket.hosts.as_ref().map_or(0, Vec::len))[1] } else { 0 };
+            after = if fresh > 0 { fresh + opening + reserve } else { plan };
+            if fresh > 0 && new.is_none() {
+                let born = live().filter(|e| e.is_pocket() && e.funded).map(|e| e.born).max().unwrap_or(self.height);
+                span = if has_old { [2, latest(born)] } else { [1, 2] };
+            } else if new.is_none() {
+                span = [FREE_REORG + 2, if has_old { 3 * FREE_REORG + 3 } else { FREE_REORG + 2 }];
+            }
             // Am Ende schließt noch der alte Kanal.
             (left, whole) = if fresh > 0 { (0, FREE_REORG) } else { (new.unwrap_or(FREE_REORG), FREE_REORG) };
         }
@@ -329,11 +357,20 @@ impl Run<'_> {
             () => "-",
         };
         let auto = u8::from(self.pocket.plan.is_some_and(|p| p.auto));
-        format!("{inside} {moving} {} {left} {whole} {auto} {note}", if down { "down" } else { "up" })
+        let mut text = format!("{inside} {moving} {} {left} {whole} {auto} {note}", if down { "down" } else { "up" });
+        if moving > 0 {
+            let soonest = span[0].max(1);
+            text += &format!("\nafter {after} {soonest} {}", span[1].max(soonest));
+        }
+        text
     }
 
-    /// Schließt alles gemeinsam, was gerade geht, und sagt, wie viel dadurch frei wird.
+    /// Schließt alles gemeinsam, was gerade geht, und sagt, wie viel dadurch frei wird. Läuft ein Auftrag, nichts: Sonst
+    /// ginge der alte Kanal zu, bevor der neue da ist, und das meiste läge schon im neuen.
     pub(super) fn collect(&mut self) -> Reply {
+        if self.pocket.plan.is_some_and(|p| p.order.is_some()) {
+            return Ok("0".into());
+        }
         self.pocket.hold = Some(Instant::now() + HOLD);
         let ready: Vec<_> = self.entries.iter().filter(|e| e.is_ready() && e.sides()[0] > 0).map(|e| (e.secret, e.sides()[0])).collect();
         self.pocket.ending.extend(ready.iter().map(|(secret, _)| *secret));

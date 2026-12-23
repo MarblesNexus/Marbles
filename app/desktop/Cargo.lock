@@ -3497,7 +3497,7 @@ dependencies = [
 
 [[package]]
 name = "marbles"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "argon2",
  "bip39",
@@ -3521,7 +3521,7 @@ dependencies = [
 
 [[package]]
 name = "marbles-app"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "hex",
  "marbles",
@@ -3531,7 +3531,7 @@ dependencies = [
 
 [[package]]
 name = "marbles-desktop"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "eframe",
  "hex",
@@ -3542,7 +3542,7 @@ dependencies = [
 
 [[package]]
 name = "marbles-tor"
-version = "0.8.0"
+version = "0.8.1"
 dependencies = [
  "arti-client",
  "futures",

@@ -195,6 +195,8 @@ struct Run {
     road: String,
     /// Name und Satz.
     note: Option<(String, String)>,
+    /// Was hinter der Uhr steht. Leer: Alles ist frei.
+    clock: Vec<String>,
 }
 
 impl Run {
@@ -334,6 +336,7 @@ impl View {
                 }
                 "says" => v.run.says = parts[1..].join(" "),
                 "road" => v.run.road = parts[1..].join(" "),
+                "clock" => v.run.clock.push(parts[1..].join(" ")),
                 "note" => v.run.note = Some((s(1), parts.get(3..).unwrap_or_default().join(" "))),
                 "hint" => v.hints.extend(Hint::parse(line.split_once(' ').unwrap_or_default().1)),
                 "tor" => v.hidden = Some(matches!(s(1).as_str(), "on" | "failed")),

@@ -326,21 +326,26 @@ struct Overview: View {
     }
 }
 
-/// Tresor, Marble Run und dazwischen die Murmel.
+/// Tresor, Marble Run und dazwischen die Murmel. Groß steht nur, was sich jetzt ausgeben lässt. Der Rest steht an der Uhr.
 private struct Sides: View {
     @Bindable var store: Store
+    @State private var showsClock = false
 
     var body: some View {
         let run = store.view.run
         let isLocked = store.view.instant.state == .locked
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 0) {
-                pot(tr("Tresor"), Money.text(run.vault, short: true), Phrase.vault.text)
-                Track(run: run).frame(width: 130, height: 24).padding(.horizontal, 10)
-                pot("Marble Run", isLocked ? "–" : Money.text(run.inside, short: true), run.says)
+                pot(tr("Tresor"), Money.text(store.view.available, short: true), Phrase.vault.text)
+                VStack(spacing: 10) {
+                    Track(run: run).frame(width: 130, height: 24)
+                    if !run.clock.isEmpty { clock }
+                }
+                .padding(.horizontal, 10)
+                pot("Marble Run", isLocked ? "–" : Money.text(store.view.instant.balance, short: true), run.says)
             }
             .fixedSize(horizontal: false, vertical: true)
-            if !run.road.isEmpty { Text(run.road).foregroundStyle(.secondary) }
+            if showsClock { ForEach(run.clock, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) } } else if !run.road.isEmpty { Text(run.road).foregroundStyle(.secondary) }
             HStack {
                 if isLocked {
                     Button(tr("Entsperren")) { store.asking = .unlock }.buttonStyle(MainButton())
@@ -354,6 +359,18 @@ private struct Sides: View {
             .fixedSize()
             if let shift = Binding($store.shift), run.moving == 0 { ShiftPanel(store: store, shift: shift) }
         }
+    }
+
+    /// So viel ist gebunden. Ein Klick zeigt darunter, wie lange noch und was am Ende wo liegt.
+    private var clock: some View {
+        Button { showsClock.toggle() } label: {
+            HStack(spacing: 5) {
+                Image(systemName: showsClock ? "clock.fill" : "clock")
+                if store.view.tied > 0 { Text(Money.text(store.view.tied, short: true)).monospacedDigit() }
+            }
+        }
+        .help(Phrase.runClock.text)
+        .accessibilityLabel(Phrase.runClock.text + (store.view.tied > 0 ? " " + Money.text(store.view.tied, short: true) : ""))
     }
 
     private func pot(_ title: String, _ amount: String, _ says: String) -> some View {

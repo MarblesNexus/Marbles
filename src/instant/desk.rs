@@ -89,10 +89,8 @@ fn plain(units: u64) -> String {
     format!("{}.{:08}", units / COIN, units % COIN)
 }
 
-/// Was im Tresor und in Marble Run liegt: `run TRESOR DRIN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS HÖCHSTENS`.
-/// Das meiste sagt `pocket::show`. So viel lässt sich noch aufladen, steht am Ende. Tresor, drin und unterwegs ergeben
-/// zusammen alles, was dem Nutzer gehört, auch was noch auf einen Block wartet. Nur Gemintes, das noch reift, fehlt.
-fn sides(view: &str, first: &str, run: &str) -> String {
+/// Was im Tresor frei ist, und was dort erst der nächste Block freigibt, meist Wechselgeld.
+fn purse_of(view: &str) -> [u64; 2] {
     let number = |text: &str| text.parse::<u64>().unwrap_or(0);
     let balance: Vec<_> = view.lines().find_map(|l| l.strip_prefix("balance ")).unwrap_or("0").split(' ').map(number).collect();
     // Bis zum nächsten Block hält die Node auch das noch für unseres, was gerade hinausgeht: `wait out BETRAG GEBÜHR`.
@@ -101,12 +99,35 @@ fn sides(view: &str, first: &str, run: &str) -> String {
         let at = |n: usize| w.get(n).map_or(0, |w| number(w));
         at(3) + if w[1] == "out" { at(2) } else { 0 }
     });
-    let free = balance[0];
+    let (free, left) = (balance[0], left.sum::<u64>());
+    let all = (free + balance.get(2).unwrap_or(&0)).saturating_sub(left);
+    [free.min(all), all.saturating_sub(free)]
+}
+
+/// Was hinter der Uhr steht. Groß zeigen die Apps nur, was jetzt ausgegeben werden kann: `balance` im Tresor und das
+/// Guthaben aus `instant`. Der Rest bis zur Summe aus `run` ist gebunden, und hier steht, warum und wie lange.
+fn clock(view: &str, first: &str, run: &str, after: Option<&str>) -> Vec<String> {
+    let numbers = |text: &str| text.split(' ').map(|w| w.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+    let (run, first) = (numbers(run), numbers(first));
+    let [free, soon] = purse_of(view);
+    let at = |list: &[u64], n: usize| list.get(n).copied().unwrap_or(0);
+    let (all, moving) = (at(&run, 1) + at(&run, 2) + at(&run, 3), at(&run, 3));
+    let rest = all.saturating_sub(free + at(&first, 2) + soon);
+    let after = after.map(numbers).filter(|_| moving > 0).map(|a| [at(&a, 0).min(all), at(&a, 1), at(&a, 2)]);
+    words::run_clock(soon, rest, moving, after.map(|[inside, from, to]| ([all - inside, inside], [from, to]))).into_iter().map(|text| format!("clock {text}")).collect()
+}
+
+/// Was im Tresor und in Marble Run liegt: `run TRESOR DRIN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS HÖCHSTENS`.
+/// Das meiste sagt `pocket::show`. So viel lässt sich noch aufladen, steht am Ende. Tresor, drin und unterwegs ergeben
+/// zusammen alles, was dem Nutzer gehört, auch was noch auf einen Block wartet. Nur Gemintes, das noch reift, fehlt.
+fn sides(view: &str, first: &str, run: &str) -> String {
+    let number = |text: &str| text.parse::<u64>().unwrap_or(0);
+    let [free, bound] = purse_of(view);
     let words: Vec<_> = run.split(' ').collect();
     let (inside, moving) = (words.first().map_or(0, |w| number(w)), words.get(1).map_or(0, |w| number(w)));
     // Beim Tauschen gibt es alte und neue Kanäle nebeneinander. Was davon nicht bestellt war, zeigen wir im Tresor.
     // Frisch Gemintes zählt noch nicht.
-    let all = (free + balance.get(2).unwrap_or(&0)).saturating_sub(left.sum()) + first.split(' ').skip(2).take(3).map(number).sum::<u64>();
+    let all = free + bound + first.split(' ').skip(2).take(3).map(number).sum::<u64>();
     let most = if moving > 0 { 0 } else { LIMIT.saturating_sub(inside).min(free.saturating_sub(SPARE)) };
     format!("run {} {run} {most}", all.saturating_sub(inside + moving))
 }
@@ -186,7 +207,14 @@ fn merge(view: &str, overview: &str, own: &[String]) -> String {
     }
     lines.push(first.into());
     lines.push(sides(view, first, more.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or(NOTHING)));
-    lines.extend(speak(&lines[lines.len() - 1], &value(first, "instant")));
+    let (run, state) = (lines[lines.len() - 1].clone(), value(first, "instant"));
+    lines.extend(speak(&run, &state));
+    if state != "none" {
+        let clock = clock(view, first, &run, more.lines().find_map(|l| l.strip_prefix("after ")));
+        // Dasselbe steht hinter der Uhr.
+        lines.retain(|l| clock.is_empty() || !l.starts_with("hint info pending "));
+        lines.extend(clock);
+    }
     lines.join("\n")
 }
 
@@ -392,7 +420,7 @@ impl Desk {
         }
         let values = ["state", "balance", "opening", "closing", "receive", "free"].map(|name| value(&state, name));
         let mut text = format!("instant {}", values.join(" "));
-        for line in state.lines().filter(|l| ["run ", "payment ", "own ", "held ", "order ", "reach "].iter().any(|w| l.starts_with(w))) {
+        for line in state.lines().filter(|l| ["run ", "after ", "payment ", "own ", "held ", "order ", "reach "].iter().any(|w| l.starts_with(w))) {
             text += &format!("\n{line}");
         }
         text
@@ -608,8 +636,18 @@ impl Desk {
                 Err(_) => return Ok((USE_CHAIN.into(), None)),
             }
         }
+        if self.is_shifting() {
+            return Err(words::still_moving(free));
+        }
         let near = self.running().and_then(|s| s.state().ok()).map_or(0, |state| value(&state, "near").parse().unwrap_or(0));
         if near > 0 && units <= free + near { Ok((COLLECT_FIRST.into(), None)) } else { Err(words::TOO_MUCH.into()) }
+    }
+
+    /// Ist gerade Geld zwischen Tresor und Marble Run unterwegs? Dann löst eine Zahlung Marble Run nicht auf.
+    fn is_shifting(&self) -> bool {
+        let state = self.running().and_then(|s| s.state().ok()).unwrap_or_default();
+        let run = state.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or(NOTHING);
+        run.split(' ').nth(1).is_some_and(|moving| moving != "0")
     }
 
     /// Gebot und Gebühr einer Zahlung über die Kette, nach dem Stand von eben.
@@ -666,6 +704,9 @@ impl Desk {
         };
         let short = |why: &String| why == NOT_ENOUGH;
         let mut sent = send();
+        if sent.as_ref().is_err_and(short) && self.is_shifting() {
+            return Err(words::still_moving(self.on_chain()?));
+        }
         if sent.as_ref().is_err_and(short)
             && let Some(service) = self.running()
             && service.collect()? > 0
@@ -807,6 +848,25 @@ mod tests {
         // In Ruhe: bis zur Grenze, aber etwas bleibt immer im Tresor.
         assert!(run(30, &format!("{} 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5))).ends_with(&format!(" - {}", c(20))));
         assert!(run(2, "0 0 0", NOTHING).ends_with(&format!(" - {}", 2 * COIN - SPARE)));
+    }
+
+    /// Die Uhr erklärt genau das, was zwischen „jetzt frei“ und der Summe fehlt.
+    #[test]
+    fn the_clock_explains_what_is_missing() {
+        let c = |n: u64| (n * COIN).to_string();
+        let text = |view: &str, first: &str, run: &str, after: Option<&str>| clock(view, first, &sides(view, first, run), after).join("|");
+        // Ruhe: keine Uhr.
+        assert_eq!(text(&format!("balance {} 0 0", c(30)), &format!("instant ready {} 0 0 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5)), None), "");
+        // Nur Wechselgeld.
+        let change = text(&format!("balance 0 0 {}\nwait out {} 0 id info x", c(10), c(4)), "instant empty 0 0 0 0 0", NOTHING, None);
+        assert_eq!(change, "clock 6,00 Marbles sind kurz gebunden und mit dem nächsten Block wieder verfügbar.");
+        // 9 liegen drin, 2 sollen hinaus: Der neue Platz hält 7 fest.
+        let part = text(&format!("balance {} 0 0", c(20)), &format!("instant ready {} {} 0 0 0", c(9), c(7)), &format!("{} {} down 4 10 0 -", c(7), c(2)), Some(&format!("{} 6 26", c(7))));
+        assert!(part.starts_with("clock 7,00 Marbles sind gebunden, bis alles angekommen ist.|clock Das ist mehr"), "{part}");
+        assert!(part.ends_with("|clock Fertig in etwa 6 bis 26 Minuten.|clock Danach liegen etwa 29,00 Marbles im Tresor und 7,00 in Marble Run."), "{part}");
+        // Beide Plätze offen: Nichts ist gebunden, aber es bleibt nicht so.
+        let both = text(&format!("balance {} 0 0", c(20)), &format!("instant ready {} 0 0 0 0", c(70)), &format!("{} {} up 0 10 0 -", c(45), c(25)), Some(&format!("{} 2 9", c(25))));
+        assert_eq!(both, "clock Fertig in etwa 2 bis 9 Minuten.|clock Danach liegen etwa 65,00 Marbles im Tresor und 25,00 in Marble Run.");
     }
 
     #[test]

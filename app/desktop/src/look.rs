@@ -188,6 +188,7 @@ pub enum Icon {
     People,
     Hammer,
     Loop,
+    Clock,
 }
 
 /// Selbst gezeichnete Zeichen, damit sie auf jedem Rechner gleich aussehen.
@@ -223,6 +224,10 @@ pub fn icon(painter: &Painter, center: Pos2, icon: Icon, color: Color32) {
         Icon::Loop => {
             painter.circle_stroke(center, 5.0, line);
             lines(&[at(2.5, -1.5), at(5.0, 1.0), at(7.5, -1.5)]);
+        }
+        Icon::Clock => {
+            painter.circle_stroke(center, 6.2, line);
+            lines(&[at(0.0, -3.6), at(0.0, 0.4), at(2.8, 2.0)]);
         }
     }
 }

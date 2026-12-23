@@ -180,6 +180,41 @@ pub fn run_road(units: u64, down: bool, left: u64) -> String {
     }
 }
 
+/// Was hinter der Uhr steht. `soon`: Das gibt der nächste Block frei. `rest`: Das ist länger gebunden, bestellt war `moving`.
+/// `after`: So viel liegt am Ende im Tresor und in Marble Run, und in so vielen Blöcken frühestens und spätestens.
+pub fn run_clock(soon: u64, rest: u64, moving: u64, after: Option<([u64; 2], [u64; 2])>) -> Vec<String> {
+    const HOUR: u64 = 60;
+    let show = |units: u64| number(rounded(units), Lang::De);
+    let mut lines = vec![];
+    if soon > 0 {
+        lines.push(format!("{} Marbles sind kurz gebunden und mit dem nächsten Block wieder verfügbar.", show(soon)));
+    }
+    if rest > 0 {
+        lines.push(format!("{} Marbles sind gebunden, bis alles angekommen ist.", show(rest)));
+    }
+    // Gebühren machen noch keinen Unterschied, den man erklären müsste.
+    if rest > moving + COIN / 100 && after.is_some() {
+        lines.push(RUN_REBUILD.into());
+    }
+    if let Some(([vault, inside], [from, to])) = after {
+        lines.push(match (from, to) {
+            (_, 0..=1) => "Fertig in etwa 1 Minute.".into(),
+            (_, 2..=100) if from >= to => format!("Fertig in etwa {to} Minuten."),
+            (_, 2..=100) => format!("Fertig in etwa {from} bis {to} Minuten."),
+            (_, 101..=2880) => format!("Fertig in etwa {} Stunden.", to.div_ceil(HOUR)),
+            _ => format!("Fertig in etwa {} Tagen.", to.div_ceil(24 * HOUR)),
+        });
+        lines.push(format!("Danach liegen etwa {} Marbles im Tresor und {} in Marble Run.", show(vault), show(inside)));
+    }
+    lines
+}
+
+/// Warum der Tresor nicht reicht, obwohl er voller aussieht: Beim Umzug hält der neue Kanal schon Geld fest, und der alte
+/// gibt seines erst am Ende zurück.
+pub fn still_moving(free: u64) -> String {
+    format!("Gerade sind nur {} Marbles im Tresor frei. Mehr geht wieder, sobald das Geld zwischen Tresor und Marble Run angekommen ist", number(rounded(free), Lang::De))
+}
+
 /// Zum Hinweis aus `pocket::show`: wie viel sich deshalb auszahlen ließe, und was zu sagen ist.
 pub fn run_note(name: &str, inside: u64) -> Option<(u64, String)> {
     /// So viel darf ruhig dort bleiben, wenn sich viel angesammelt hat.
@@ -464,6 +499,8 @@ texts! {
     RUN_EMPTY = "Lade auf, dann bezahlst du in Sekunden.";
     RUN_COMING = "Gleich kannst du damit bezahlen.";
     RUN_LEAVING = "Wird ausgezahlt.";
+    RUN_REBUILD = "Das ist mehr, als du bewegst: Ein neuer Platz entsteht, bevor der alte schließt. So kannst du weiter sofort bezahlen.";
+    RUN_CLOCK = "Was gerade gebunden ist";
     RUN_OFFLINE = "Gerade nicht erreichbar. Bezahlt wird solange aus dem Tresor.";
     RUN_MISSING = "Gerade nicht erreichbar. Lag hier früher Guthaben von dir, holt Marbles es zurück, sobald es geht.";
     LOAD = "Dauert etwa 10 Minuten und kostet weniger als 0,001 Marbles Netzgebühr. Lade nur auf, was du bald ausgibst: Geht dein Gerät verloren, genügen die 24 Wörter dafür nicht immer.";
@@ -513,7 +550,8 @@ texts! {
     BILL = "Zeig diesen Code dem, der bezahlt. Er gilt für genau eine Zahlung.";
 }
 
-/// Mindestens zwei Stellen nach dem Komma, sonst so viele wie nötig.
+/// Mindestens zwei Stellen nach dem Komma, sonst so viele wie nötig. Nie genau drei: „19,995“ lehnt `typed_amount` ab, weil
+/// es auch neunzehntausend heißen könnte. Was wir zeigen, muss sich aber so eintippen lassen.
 fn number(units: u64, lang: Lang) -> String {
     let (thousands, point) = lang.marks();
     let whole = (units / COIN).to_string();
@@ -526,7 +564,8 @@ fn number(units: u64, lang: Lang) -> String {
     }
     let digits = format!("{:08}", units % COIN);
     text.push(point);
-    text + &digits[..digits.trim_end_matches('0').len().max(2)]
+    let needed = digits.trim_end_matches('0').len().max(2);
+    text + &digits[..if needed == 3 && units >= COIN { 4 } else { needed }]
 }
 
 /// Auf zwei Stellen abgerundet. Kleinstbeträge erscheinen nicht als 0,00.
@@ -580,6 +619,17 @@ mod tests {
         assert_eq!((money(150_000_001).as_str(), short(596_046_447).as_str()), ("1,50000001", "5,96"));
         assert_eq!(short(4100), "0,000041");
         assert_eq!(number(123_456_789_000_000, Lang::En), "1,234,567.89");
+    }
+
+    /// „So viel wie geht“ schreibt seinen Betrag in dasselbe Feld, in das Menschen tippen.
+    #[test]
+    fn every_amount_shown_can_be_typed() {
+        for units in [1, 500_000, 12_500_000, COIN, 1_999_500_000, 1_999_550_000, 1_999_555_000, 2_499_999_999, 99_912_300_000] {
+            for lang in [Lang::De, Lang::En] {
+                assert_eq!(typed_amount(&number(units, lang)), Ok(units), "{}", number(units, lang));
+            }
+        }
+        assert_eq!(number(1_999_500_000, Lang::De), "19,9950");
     }
 
     #[test]

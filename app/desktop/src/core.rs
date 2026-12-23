@@ -291,6 +291,8 @@ pub struct Run {
     pub says: String,
     pub road: String,
     pub note: Option<(String, u64, String)>,
+    /// Was hinter der Uhr steht. Leer: Alles ist frei.
+    pub clock: Vec<String>,
 }
 
 /// Eine Zahlung, bei der der Nutzer etwas entscheiden kann.
@@ -373,6 +375,7 @@ impl Snapshot {
                 }
                 ("says", _) => s.run.says = w[1..].join(" "),
                 ("road", _) => s.run.road = w[1..].join(" "),
+                ("clock", _) => s.run.clock.push(w[1..].join(" ")),
                 ("note", _) => s.run.note = Some((word(1).into(), int(2), w.get(3..).unwrap_or_default().join(" "))),
                 ("tor", _) => s.hidden = Some(["on", "failed"].contains(&word(1))),
                 ("hint", _) => s.hints.extend(Hint::parse(&w[1..].join(" "))),
@@ -407,6 +410,11 @@ impl Snapshot {
     /// Alles, was sich gerade ausgeben lässt, sofort oder über die Kette.
     pub fn spendable(&self) -> u64 {
         self.available + self.instant.balance
+    }
+
+    /// Gehört dem Nutzer, lässt sich aber gerade nicht ausgeben.
+    pub fn tied(&self) -> u64 {
+        self.together().saturating_sub(self.spendable())
     }
 
     /// Gibt es in diesem Netz Marble Run?

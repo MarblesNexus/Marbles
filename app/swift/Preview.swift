@@ -62,10 +62,13 @@ enum Preview {
                 case "send", "request", "bill": store.view.instant = Instant(state: .ready, balance: 950_000_000, room: 1_200_000_000, free: 100_000_000)
                 case let run where run.hasPrefix("run-"):
                     let state: Instant.State = ["run-empty": .off, "run-locked": .locked, "run-moving": .opening][run] ?? .ready
-                    store.view.instant = Instant(state: state, balance: 0, room: 0, free: 100_000_000)
+                    store.view.instant = Instant(state: state, balance: state == .ready ? 950_000_000 : 0, room: 0, free: 100_000_000)
                     store.view.hints = []
                     store.view.run = Run(vault: 23_280_000_000, inside: state == .ready ? 950_000_000 : 0, most: 1_550_000_000, says: (state == .ready ? Phrase.runReady : state == .locked ? .instantLocked : state == .opening ? .runComing : .runEmpty).text)
-                    if run == "run-moving" { (store.view.run.moving, store.view.run.part, store.view.run.road) = (950_000_000, 0.6, tr("{} Marbles unterwegs zu Marble Run, noch etwa {} Blöcke", "9,50", 4)) }
+                    store.view.available = store.view.run.vault
+                    if run == "run-moving" { (store.view.run.moving, store.view.run.part, store.view.run.road) = (950_000_000, 0.6, tr("{} Marbles unterwegs zu Marble Run, noch etwa {} Blöcke", "9,50", 4))
+                        store.view.run.clock = [tr("{} Marbles sind gebunden, bis alles angekommen ist.", "9,50"), tr("Fertig in etwa {} Minuten.", 4), tr("Danach liegen etwa {} Marbles im Tresor und {} in Marble Run.", "232,80", "9,50")]
+                    }
                     if run == "run-load" { store.shift = .init(isDown: false, units: 1_000_000_000) }
                     if run == "run-unload" { store.shift = .init(isDown: true, units: 950_000_000) }
                     if run == "run-note" { store.view.run.note = .init(name: "manual", units: 950_000_000, text: tr("Neu: Du bestimmst, was in Marble Run liegt. Deine {} Marbles bleiben dort. Von selbst nachgeladen wird nicht mehr.", "9,50")) }

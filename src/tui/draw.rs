@@ -256,15 +256,16 @@ fn wrap(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// Tresor, Marble Run und dazwischen die Murmel: So weit sie ist, so weit ist es wirklich.
+/// Tresor, Marble Run und dazwischen die Murmel: So weit sie ist, so weit ist es wirklich. Beide Zahlen lassen sich jetzt
+/// ausgeben, was gebunden ist, steht hinter der Uhr und darunter.
 fn sides(app: &App) -> Vec<Line<'static>> {
     const WAY: usize = 14;
     let (q, run) = (&app.view.quick, &app.view.run);
     if matches!(q.state.as_str(), "" | "none") {
         return vec![];
     }
-    let inside = if q.state == "locked" { "–".into() } else { short(run.inside) };
-    let mut line = vec![format!("{} ", tr("Tresor")).fg(DIM), short(run.vault).fg(TEXT).bold(), "  ".into()];
+    let inside = if q.state == "locked" { "–".into() } else { short(q.balance) };
+    let mut line = vec![format!("{} ", tr("Tresor")).fg(DIM), short(app.view.balance[0]).fg(TEXT).bold(), "  ".into()];
     let part = run.done * (WAY - 1) / 100;
     let at = if run.down { WAY - 1 - part } else { part };
     line.push("─".repeat(if run.moving > 0 { at } else { WAY }).fg(LINE));
@@ -273,8 +274,12 @@ fn sides(app: &App) -> Vec<Line<'static>> {
         line.push("─".repeat(WAY - 1 - at).fg(LINE));
     }
     line.extend(["  Marble Run ".fg(DIM), inside.fg(TEXT).bold()]);
+    let tied = run.together().saturating_sub(app.view.balance[0] + q.balance);
+    if !run.clock.is_empty() && tied > 0 {
+        line.push(format!("  ◷ {}", short(tied)).fg(WARN));
+    }
     let about = if run.road.is_empty() { &run.says } else { &run.road };
-    vec![Line::from(line), Line::from(about.clone().fg(DIM))]
+    [Line::from(line), Line::from(about.clone().fg(DIM))].into_iter().chain(run.clock.iter().map(|text| Line::from(text.clone().fg(DIM)))).collect()
 }
 
 /// Was sich mit Marble Run gerade tun lässt, als Tasten.

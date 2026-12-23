@@ -2,6 +2,15 @@
 
 Alle Versionen laufen im Testnetz. Coins haben keinen Wert.
 
+## 0.8.1
+
+- **Tresor und Marble Run zeigen nur noch, was du jetzt ausgeben kannst.** Ist etwas unterwegs, steht der gebundene Betrag an einer
+  Uhr dazwischen. Ein Klick darauf zeigt, wie lange es noch dauert und was danach wo liegt
+- **Behoben:** „So viel wie geht“ trug manchmal einen Betrag ein, den die App selbst nicht annahm, zum Beispiel 24,995
+- **Behoben:** Reichte der Tresor während des Aufladens oder Auszahlens nicht für eine Zahlung, wartete sie bis zu 20 Minuten und scheiterte
+  dann. Jetzt sagt die App sofort, wie viel gerade frei ist
+- Nur für Wallets. Nodes und Vermittler mit 0.8.0 müssen nichts tun
+
 ## 0.8.0
 
 - **Sofort an eine Adresse zahlen:** Haben beide Marble Run aufgeladen und beim selben Vermittler einen Kanal, kommt eine Zahlung an eine

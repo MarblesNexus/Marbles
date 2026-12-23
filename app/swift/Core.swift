@@ -167,7 +167,7 @@ enum Phrase: String, CaseIterable {
     case slogan = "SLOGAN", password = "PASSWORD", words = "WORDS", checkWords = "CHECK_WORDS", restore = "RESTORE"
     case receive = "RECEIVE", fee = "FEE", final = "FINAL", firstPayment = "FIRST_PAYMENT", tooMuch = "TOO_MUCH", sent = "SENT"
     case speedUp = "SPEEDUP", spedUp = "SPED_UP", refill = "REFILL", refilled = "REFILLED", contacts = "CONTACTS", ready = "READY"
-    case vault = "VAULT", runReady = "RUN_READY", runEmpty = "RUN_EMPTY", runComing = "RUN_COMING", runLeaving = "RUN_LEAVING", runOffline = "RUN_OFFLINE", runMissing = "RUN_MISSING"
+    case vault = "VAULT", runReady = "RUN_READY", runEmpty = "RUN_EMPTY", runComing = "RUN_COMING", runLeaving = "RUN_LEAVING", runClock = "RUN_CLOCK", runRebuild = "RUN_REBUILD", runOffline = "RUN_OFFLINE", runMissing = "RUN_MISSING"
     case load = "LOAD", loadAuto = "LOAD_AUTO", unload = "UNLOAD", unloadPart = "UNLOAD_PART", unloadAlone = "UNLOAD_ALONE", room = "ROOM", noRoom = "NO_ROOM"
     case instantOpen = "INSTANT_OPEN", instantLocked = "INSTANT_LOCKED"
     case instantSearching = "INSTANT_SEARCHING", byBlock = "BY_BLOCK", askBill = "ASK_BILL", byBlockFee = "BY_BLOCK_FEE", busy = "BUSY", collect = "COLLECT", hidden = "HIDDEN", notInstant = "NOT_INSTANT", updating = "UPDATING", paid = "PAID", bill = "BILL"
@@ -258,6 +258,8 @@ struct Run: Equatable {
     var says = ""
     var road = ""
     var note: Note?
+    /// Was hinter der Uhr steht. Leer: Alles ist frei.
+    var clock: [String] = []
     struct Note: Equatable {
         let name: String
         /// So viel ließe sich deshalb in den Tresor holen.
@@ -443,6 +445,8 @@ struct Snapshot: Equatable {
     var total: UInt64 { run.together + maturing }
     /// Alles, was sich gerade ausgeben lässt, sofort oder über die Kette.
     var spendable: UInt64 { available + instant.balance }
+    /// Gehört dem Nutzer, lässt sich aber gerade nicht ausgeben.
+    var tied: UInt64 { run.together > spendable ? run.together - spendable : 0 }
 
     init() {}
 
@@ -480,6 +484,7 @@ struct Snapshot: Equatable {
                 run = Run(vault: units(1), inside: units(2), moving: units(3), isDown: word(4) == "down", part: min(1, max(0, part)), isAuto: int(7) == 1, most: units(9))
             case "says": run.says = words.dropFirst().joined(separator: " ")
             case "road": run.road = words.dropFirst().joined(separator: " ")
+            case "clock": run.clock.append(words.dropFirst().joined(separator: " "))
             case "note": run.note = Run.Note(name: word(1), units: units(2), text: words.dropFirst(3).joined(separator: " "))
             case "tor": hidden = ["on", "failed"].contains(word(1))
             case "unpaid": unpaid.insert(word(1))
@@ -523,7 +528,7 @@ struct Snapshot: Equatable {
 enum Money {
     static let coin: UInt64 = 100_000_000
 
-    /// Zum Lesen, in der Schreibweise der Sprache. `short` rundet auf zwei Stellen ab.
+    /// Zum Lesen, in der Schreibweise der Sprache. `short` rundet auf zwei Stellen ab. Nie genau drei Stellen, siehe `words::number`.
     static func text(_ units: UInt64, short: Bool = false) -> String {
         let (thousands, point) = Language.current == .de ? (".", ",") : (",", ".")
         let whole = String(units / coin)
@@ -537,6 +542,7 @@ enum Money {
         // Kleinstbeträge nicht als 0,00 anzeigen.
         if short && (units == 0 || units >= coin / 100) { return grouped + point + digits.prefix(2) }
         while digits.count > 2 && digits.hasSuffix("0") { digits.removeLast() }
+        if digits.count == 3 && units >= coin { digits += "0" }
         return grouped + point + digits
     }
 
