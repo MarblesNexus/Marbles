@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora
+RUN dnf -y -q install tor procps-ng iproute && dnf clean all

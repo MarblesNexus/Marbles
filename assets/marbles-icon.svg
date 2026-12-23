@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-200 -200 400 400">
+<defs>
+<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1F6BFF"/><stop offset=".5" stop-color="#5A3DF0"/><stop offset="1" stop-color="#A020E0"/></linearGradient>
+<radialGradient id="e" cx=".42" cy=".38" r=".62"><stop offset=".6" stop-color="#1A0B5E" stop-opacity="0"/><stop offset="1" stop-color="#1A0B5E" stop-opacity=".55"/></radialGradient>
+<linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7FE3FF"/><stop offset="1" stop-color="#3D8BFF"/></linearGradient>
+<linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C58CFF"/><stop offset="1" stop-color="#F0B8FF"/></linearGradient>
+</defs>
+<circle r="200" fill="url(#g)"/>
+<circle r="200" fill="url(#e)"/>
+<g transform="rotate(32)">
+<path d="M0 -156C-50 -60 -215 60 0 156C-265 60 -150 -60 0 -156Z" fill="url(#a)"/>
+<path d="M0 -156C215 -60 50 60 0 156C150 60 265 -60 0 -156Z" fill="url(#b)"/>
+<path d="M0 -156C150 -60 -50 60 0 156C-150 60 50 -60 0 -156Z" fill="#ffffff"/>
+</g>
+<path d="M-168 -66A180 180 0 0 1 -86 -158" fill="none" stroke="#ffffff" stroke-width="13" stroke-linecap="round" opacity=".9"/>
+</svg>

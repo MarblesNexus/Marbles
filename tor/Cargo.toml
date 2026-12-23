@@ -1,0 +1,17 @@
+[package]
+name = "marbles-tor"
+version = "0.7.3"
+edition = "2024"
+license = "MIT"
+
+# Arti ist Tor in Rust, vom Tor-Projekt selbst. Nur, was ein Besucher braucht: kein Relay, kein
+# Ausgang, keine eigene Onion-Adresse.
+[dependencies]
+arti-client = { version = "0.49.0", default-features = false, features = ["tokio", "rustls", "compression", "onion-service-client", "static-sqlite"] }
+futures = { version = "0.3", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "io-util", "time", "macros", "sync"] }
+tor-rtcompat = { version = "0.49.0", default-features = false, features = ["tokio", "rustls"] }
+
+# Eigenständig, damit das Hauptprojekt unverändert baut.
+[workspace]

@@ -1,0 +1,14 @@
+# Für `cargo audit`: bekannte Lücken, die uns nicht treffen oder nur harmlos, jeweils mit Grund. Alles andere gilt als Fehler.
+# Bei jeder neuen Version von arti prüfen, ob noch etwas davon nötig ist.
+[advisories]
+ignore = [
+    # Marvin-Angriff auf das Entschlüsseln mit RSA. Kommt nur mit Tor (arti) herein, und das prüft damit nur
+    # Unterschriften alter Relais. Einen geheimen RSA-Schlüssel haben wir nirgends.
+    "RUSTSEC-2023-0071",
+    # Steht nur in den Lockdateien, wird nie mitgebaut: `cargo tree -i crypto-bigint@0.5.5` findet nichts.
+    "RUSTSEC-2026-0387",
+    # Ein Programm auf demselben Rechner kann die Linux-App von D-Bus trennen. Darüber läuft bei uns nur die Vorlesehilfe
+    # (accesskit), Geld und Netz nicht. Behoben ab zbus 6.9.0, das accesskit 0.24 noch nicht nimmt: mit dem nächsten eframe
+    # prüfen und dann hier streichen. Stand 27.12.2026.
+    "RUSTSEC-2026-0724",
+]

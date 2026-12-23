@@ -1,0 +1,38 @@
+[Unit]
+Description=Marbles Node
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/marbles.conf
+ExecStart=/usr/local/bin/marbles --data /var/lib/marbles $MARBLES_OPTIONS run
+User=marbles
+Group=marbles
+StateDirectory=marbles
+StateDirectoryMode=0700
+Restart=always
+RestartSec=10
+# Jede Verbindung braucht Dateinummern, üblich wären nur 1024.
+LimitNOFILE=65536
+# Andere Dienste auf dem Rechner haben Vorrang.
+Nice=15
+CPUWeight=20
+IOWeight=20
+MemoryHigh=500M
+MemoryMax=700M
+MemorySwapMax=200M
+# Die Node sieht nur ihren eigenen Ordner. RandomX braucht ausführbaren Speicher,
+# deshalb fehlt MemoryDenyWriteExecute.
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

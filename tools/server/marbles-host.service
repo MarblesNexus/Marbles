@@ -1,0 +1,37 @@
+[Unit]
+Description=Marbles host for instant payments
+After=marbles.service
+Requires=marbles.service
+PartOf=marbles.service
+
+[Service]
+EnvironmentFile=-/etc/marbles-host.conf
+LoadCredential=password:/etc/marbles-host.password
+# Das Passwort kommt über die Eingabe. Sie bleibt offen, ihr Ende hieße aufhören.
+ExecStart=/bin/sh -c '(cat "$CREDENTIALS_DIRECTORY/password"; echo "$MARBLES_HOST"; exec sleep infinity) | exec /usr/local/bin/marbles --data /var/lib/marbles --host --listen [::]:17557 instant'
+User=marbles
+Group=marbles
+StateDirectory=marbles
+StateDirectoryMode=0700
+Restart=always
+RestartSec=10
+# Jede Verbindung braucht eine Dateinummer, üblich wären nur 1024.
+LimitNOFILE=65536
+# Einen Thread braucht nur, wer sich gerade anmeldet.
+TasksMax=4096
+Nice=10
+# Mit den Kunden wächst auch der Speicher. Auf dem kleinsten Server sind das rund 500 MB.
+MemoryMax=50%
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

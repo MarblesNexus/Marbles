@@ -1,0 +1,28 @@
+[package]
+name = "marbles-app"
+version = "0.7.3"
+edition = "2024"
+license = "MIT"
+
+[lib]
+name = "marbles_app"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+marbles = { path = "../.." }
+marbles-tor = { path = "../../tor" }
+hex = "0.4.3"
+zeroize = "1.9.2"
+
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true
+
+# Das Original baut nicht für das iPhone.
+[patch.crates-io]
+sysinfo = { path = "../../vendor/sysinfo" }
+
+# Eigenständig, damit das Hauptprojekt unverändert baut.
+[workspace]

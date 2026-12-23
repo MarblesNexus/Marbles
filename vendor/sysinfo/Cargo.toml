@@ -1,0 +1,12 @@
+[package]
+name = "sysinfo"
+version = "0.38.4"
+edition = "2024"
+license = "MIT"
+description = "Platzhalter, siehe src/lib.rs"
+publish = false
+
+[features]
+system = []
+
+[workspace]

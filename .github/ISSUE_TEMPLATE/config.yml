@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a serious flaw
+    url: https://github.com/MarblesNexus/Marbles/security/policy
+    about: Please write before you publish it, so that it can be fixed first.

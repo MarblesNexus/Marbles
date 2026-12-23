@@ -1,0 +1,220 @@
+#!/bin/sh
+# For whoever runs a Marble Run host on this server. Set up by host.sh.
+#   sudo marbles-host                      how is it doing?
+#   sudo marbles-host words                show the 24 words once, then forget them
+#   sudo marbles-host settings             where the earnings go, how much stays here, mining
+#   sudo marbles-host payout ADDRESS ...   send the earnings to these addresses of yours
+#   sudo marbles-host pay ADDRESS AMOUNT   send money away
+#   sudo marbles-host check                can others reach this server?
+#   sudo marbles-host stop                 pay everything out and take no new customers
+#   sudo marbles-host start                go on again
+set -eu
+[ "$(id -u)" = 0 ] || { echo "Please run this with sudo." >&2; exit 1; }
+data=/var/lib/marbles
+conf=/etc/marbles-host.conf
+words=/root/marbles-host-words.txt
+usual=400
+if [ -n "${MARBLES_TRY:-}" ]; then
+    # Before anything is installed: node.sh asks its questions with the program it has just downloaded.
+    data=$MARBLES_TRY/ask
+    marbles() { "$MARBLES_TRY/marbles" --lang en --data "$data" "$@"; }
+else
+    marbles() { setpriv --reuid marbles --regid marbles --clear-groups /usr/local/bin/marbles --lang en --data $data "$@"; }
+fi
+wish=$data/instant/payout.txt
+amount() { awk -v n="$1" 'BEGIN { printf "%.2f", n / 100000000 }'; }
+mode() {
+    sed -i "s/^MARBLES_HOST=.*/MARBLES_HOST=$1/" $conf
+    systemctl stop marbles-host
+    rm -f $data/instant/host.txt
+    systemctl start marbles-host
+}
+
+# What was answered before.
+kept() { sed -n 's/^keep //p' "$wish" 2>/dev/null | awk -v usual=$usual '{ n = $1 / 100000000 } END { if (n <= 0) n = usual; printf "%.8f", n }'; }
+known() { sed -n 's/^to //p' "$wish" 2>/dev/null | tr '\n' ' ' || true; }
+mines() { grep -qs '^mine ' "$wish"; }
+
+# Full speed needs more than 2 GB. Half of the processor stays free for the node and its customers.
+mine() {
+    size=$(awk '/^MemTotal/ {print $2}' /proc/meminfo)
+    threads=$(($(nproc) / 2))
+    [ $threads -ge 1 ] || threads=1
+    if [ "$1" = no ]; then
+        marbles payout-mine off
+    elif [ "$size" -lt 1800000 ]; then
+        marbles payout-mine off >/dev/null
+        echo "This server has too little memory to mine, it needs 2 GB."
+    elif [ "$size" -lt 3600000 ]; then
+        marbles payout-mine light $threads
+    else
+        marbles payout-mine fast $threads
+    fi
+}
+
+# Three questions, Enter always keeps what is in brackets.
+settings() {
+    keep=$(kept)
+    to=$(known)
+    echo
+    echo "1. Where should your earnings go? Open your Marbles app, \"Receive\", and copy your address."
+    echo "   Even better: the 30 addresses for your host at the bottom of that page."
+    echo "   Never type your 24 words here."
+    while :; do
+        if [ -n "$to" ]; then printf "   Address (Enter: as before): "; else printf "   Address (Enter: later): "; fi
+        read -r answer || answer=
+        [ -n "$answer" ] || break
+        case "$answer" in
+            # Every address has digits. Words must not even reach another program.
+            *[0-9]*) ;;
+            *) echo "   This is not an address. If these are your 24 words: they do not belong here, nothing was saved."
+               continue ;;
+        esac
+        # shellcheck disable=SC2086
+        if said=$(marbles payout-set "$keep" $answer 2>&1); then
+            to=$answer
+            case "$answer" in
+                *" "*) echo "   $said." ;;
+                *) echo "   $said. It ends in $(printf %s "$answer" | tail -c 6)." ;;
+            esac
+            break
+        fi
+        echo "   ${said#Error: }."
+    done
+    echo
+    echo "2. How many Marbles should stay on this server, to lend them to customers?"
+    echo "   Whatever is free above that goes to your address once a day. Only leave here what"
+    echo "   you could bear to lose."
+    while :; do
+        printf "   Amount (Enter: %s): " "$(echo "$keep" | sed 's/0*$//; s/\.$//')"
+        read -r answer || answer=
+        # shellcheck disable=SC2086
+        if said=$(marbles payout-set "${answer:-$keep}" $to 2>&1); then break; fi
+        echo "   ${said#Error: }."
+    done
+    echo
+    echo "3. Should the server mine its first Marbles itself? It stops as soon as it has that many."
+    echo "   On a small server this takes days, and longer as the network grows. Many providers"
+    echo "   forbid mining and block servers for it. Look at your contract first."
+    if mines; then printf "   Mine? (Y/n): "; else printf "   Mine? (y/N): "; fi
+    read -r answer || answer=
+    case "$answer" in
+        [YyJj]*) mine yes ;;
+        "") ;;
+        *) mine no ;;
+    esac
+    echo
+}
+
+# The node gets a little more memory while it may mine. Only restarts it if something changes.
+room() {
+    extra=/etc/systemd/system/marbles.service.d/mining.conf
+    how=$(sed -n 's/^mine \([a-z]*\) .*/\1/p' "$wish" 2>/dev/null || true)
+    case "$how" in
+        fast) limits="MemoryHigh=3000M MemoryMax=3300M" ;;
+        light) limits="MemoryHigh=850M MemoryMax=1050M" ;;
+        *) limits= ;;
+    esac
+    [ "$limits" != "$(sed -n 's/^# //p' $extra 2>/dev/null || true)" ] || return 0
+    if [ -n "$limits" ]; then
+        mkdir -p "${extra%/*}"
+        { echo "# $limits"; echo "[Service]"; echo "$limits" | tr ' ' '\n'; } > $extra
+        chmod 644 $extra
+    else
+        rm -f $extra
+        rmdir "${extra%/*}" 2>/dev/null || true
+    fi
+    systemctl daemon-reload
+    systemctl restart marbles
+}
+
+# Calls this server through Tor, so the call really comes from the internet and nobody has to check for us.
+check() {
+    name=$(sed -n 's/^MARBLES_NAME=//p' $conf)
+    end=$(($(date +%s) + 600))
+    asked=
+    echo "Calling this server from outside, as $name. That can take a few minutes ..."
+    while :; do
+        found=$(marbles reach "$name" 17555 17557 2>/dev/null) || true
+        shut=$(echo "$found" | sed -n 's/ closed$//p' | paste -sd ' ' | sed 's/ / and /')
+        if [ -n "$found" ] && [ -z "$shut" ]; then
+            echo "Others can reach your host."
+            return
+        fi
+        if [ -n "$shut" ] && [ "$shut" != "$asked" ]; then
+            asked=$shut
+            echo "One thing is missing: open TCP port $shut in the firewall of your provider."
+            [ "${1:-}" = once ] || echo "This looks again by itself. You can also close this window."
+        fi
+        if [ "${1:-}" = once ] || [ "$(date +%s)" -ge $end ]; then
+            [ -n "$found" ] || echo "Tor does not answer yet, so this could not be checked."
+            echo "To look again later: sudo marbles-host check"
+            return
+        fi
+        sleep 30
+    done
+}
+
+case "${1:-status}" in
+    status)
+        systemctl is-active -q marbles-host || { echo "The host is not running. See: journalctl -u marbles-host"; exit 1; }
+        [ -s $data/instant/host.txt ] || { echo "The host is still starting. If that takes long, see: journalctl -u marbles-host"; exit 0; }
+        read -r state all ready inside < $data/instant/host.txt
+        case $state in
+            open) echo "The host is open." ;;
+            closing) echo "The host is closing. Customers who are away have three days to answer, so this can take a while." ;;
+            closed) echo "The host is closed and everything is paid out." ;;
+        esac
+        echo "Channels: $all, usable right now: $ready"
+        echo "Marbles lent to them: $(amount "$inside")"
+        echo "In the wallet:"
+        marbles balance
+        echo "To send it more:"
+        echo "  $(marbles address)"
+        [ ! -e $words ] || echo "You have not written down the 24 words yet: sudo marbles-host words"
+        echo
+        marbles payout
+        if marbles payout-check && [ -t 0 ]; then
+            printf "Amount (Enter: later): "
+            read -r answer || answer=
+            [ -z "$answer" ] || marbles payout-check "$answer"
+        else
+            echo "To change that: sudo marbles-host settings"
+        fi ;;
+    words)
+        [ -e $words ] || { echo "They were shown before and are no longer on this server."; exit 1; }
+        cat $words
+        printf "Have you written them down? Then type yes and they are deleted here: "
+        read -r answer
+        if [ "$answer" = yes ]; then rm -f $words; echo "Deleted."; else echo "They stay in $words for now."; fi ;;
+    settings)
+        settings
+        [ -n "${MARBLES_TRY:-}" ] || room ;;
+    # For node.sh and host.sh: the same without questions. An empty answer keeps what is there.
+    set)
+        # shellcheck disable=SC2046,SC2086
+        marbles payout-set "${3:-$(kept)}" ${2:-$(known)}
+        [ -z "${4:-}" ] || mine "$4"
+        [ -n "${MARBLES_TRY:-}" ] || room ;;
+    # For host.sh, after it has written down new answers.
+    room)
+        room ;;
+    payout)
+        [ $# -gt 1 ] || { marbles payout; exit 0; }
+        shift
+        marbles payout-set "$(kept)" "$@" ;;
+    pay)
+        [ $# = 3 ] || { echo "Like this: sudo marbles-host pay ADDRESS AMOUNT" >&2; exit 1; }
+        marbles send "$2" "$3" < /etc/marbles-host.password ;;
+    check)
+        check "${2:-}" ;;
+    stop)
+        mode close-all
+        echo "The host is paying everything out. To see how far it is: sudo marbles-host" ;;
+    start)
+        mode ""
+        echo "The host is open again." ;;
+    *)
+        sed -n 's/^#   //p' "$0"
+        exit 1 ;;
+esac

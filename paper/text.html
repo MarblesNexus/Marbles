@@ -1,0 +1,134 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Marbles: Digital Cash for Ordinary Computers</title>
+<style>
+@page { size: A4; margin: 21mm 20mm 20mm; @bottom-center { content: counter(page); font: 8.5pt "Noto Sans"; color: #666; } }
+body { font: 10pt/1.5 "Noto Serif", serif; color: #191919; margin: 0; }
+h1, h2, h3, .meta, table, svg, figcaption, .note { font-family: "Noto Sans", sans-serif; }
+h1 { font-size: 23pt; line-height: 1.15; margin: 0 0 3mm; letter-spacing: -.01em; text-wrap: balance; }
+.meta { font-size: 9pt; color: #666; margin: 0 0 7mm; }
+h2 { font-size: 13pt; margin: 8mm 0 2mm; break-after: avoid; }
+h3 { font-size: 10pt; margin: 4mm 0 1mm; break-after: avoid; }
+p { margin: 0 0 2.6mm; orphans: 3; widows: 3; hyphens: auto; }
+ul, ol { margin: 0 0 3mm; padding-left: 5.5mm; } li { margin-bottom: 1mm; }
+.refs { font-size: 8.8pt; line-height: 1.4; } .refs li { margin-bottom: .5mm; }
+.abstract { border-top: 1px solid #191919; border-bottom: 1px solid #191919; padding: 4mm 0 1.5mm; }
+.note { font-size: 9pt; line-height: 1.45; background: #f4f4f4; border-radius: 4px; padding: 3mm 4mm; margin: 0 0 6mm; }
+figure { margin: 5mm 0 6mm; break-inside: avoid; } svg { width: 100%; display: block; }
+figcaption { font-size: 8.5pt; line-height: 1.4; color: #666; margin-top: 2.5mm; } figcaption b { color: #191919; }
+table { border-collapse: collapse; width: 100%; font-size: 8.8pt; line-height: 1.4; margin: 3mm 0 5mm; break-inside: avoid; }
+td, th { text-align: left; vertical-align: top; padding: 1.5mm 3mm 1.5mm 0; border-bottom: 1px solid #e4e4e4; } th { border-color: #191919; }
+a { color: inherit; text-decoration-color: #9c9c9c; }
+</style></head><body>
+<h1>Marbles: Digital Cash for Ordinary Computers</h1>
+<p class="meta">The Marbles project · marbles.nexus@protonmail.com · Draft 0.6 · 27 December 2026</p>
+<p class="note"><b>This is a draft for a test network.</b> Rules may change before launch. The design and code have not been independently reviewed, and test coins have no value.</p>
+<div class="abstract"><p><b>Abstract.</b> Marbles is a peer-to-peer currency without an operator. As in Bitcoin, proof of work orders payments into one shared chain and the money supply is capped. Marbles differs in three ways. Mining uses an algorithm built for ordinary processors. Payments are signed with a post-quantum signature scheme, and every wallet address hides a backup key based on a different one. Each block header commits to the complete history and to every unspent coin, so a light wallet can check what it is told instead of trusting a single node. The cost is size: a simple payment takes about 5.5 kB, which limits the chain to about three payments per second. Everyday payments are meant to move to a second layer, which exists in the software but has not been reviewed by anyone else.</p></div>
+
+<h2>1. Goals</h2>
+<ul><li>A means of payment for everyday use, not a platform for arbitrary programs</li><li>No operator, no master key and no checkpoints set by developers</li><li>Mining and full verification should remain possible on an ordinary PC</li><li>Whatever is hard to change later is settled before launch</li></ul>
+<p>Full anonymity is not a goal. Amounts are public so that anyone can verify the money supply.</p>
+<table><tr><th>Parameter</th><th>Value</th></tr>
+<tr><td>Block interval</td><td>60 seconds on average</td></tr><tr><td>Block size</td><td>at most 1,000,000 bytes</td></tr>
+<tr><td>Ticker</td><td>MRBLS</td></tr>
+<tr><td>Supply cap</td><td>50,000,000 MRBLS, each divisible into 100,000,000 units</td></tr>
+<tr><td>Proof of work</td><td>RandomX with its own salt</td></tr><tr><td>Difficulty</td><td>adjusted every block (ASERT, 2-hour half-life)</td></tr>
+<tr><td>Signatures</td><td>ML-DSA-65 (FIPS 204); backup SLH-DSA-SHA2-128s (FIPS 205)</td></tr>
+<tr><td>Newly mined coins</td><td>spendable after 100 blocks</td></tr></table>
+
+<h2>2. Blocks</h2>
+<p>Marbles keeps no accounts. It tracks unspent coins, as Bitcoin does. A payment consumes coins and creates new ones, and the difference is the fee. Each header links to the previous block and commits to the payments, to the history of all earlier blocks with their accumulated work, and to the set of unspent coins before the block.</p>
+<figure>{{chain}}<figcaption><b>Figure 1.</b> Block structure. The two highlighted commitments let a light wallet verify answers. Contents and signatures are stored separately.</figcaption></figure>
+<p>Because signatures are kept apart, a node can delete those older than about two weeks. With permanently full blocks this leaves about 14 GB of new data per year instead of 526 GB. Newcomers can only verify everything from the start if enough nodes keep the full record.</p>
+<h3>Limiting growth</h3>
+<p>A block may increase the number of unspent coins by at most 1,000. Without this limit an attacker could cheaply fill every node with tiny amounts. Creating additional coins costs a surcharge; combining them does not.</p>
+
+<h2>3. Payments and addresses</h2>
+<p>A signature covers the network, the payment, and the amounts and addresses of the coins being spent. A test-network payment is therefore invalid on any other network. The identifier of a payment does not depend on its signatures. Each address signs once per payment, even when several of its coins are spent.</p>
+<figure>{{size}}<figcaption><b>Figure 2.</b> A simple payment with one input and two outputs takes 5,480 bytes. The key and signature make up 96% of it. About 180 such payments fit into a block.</figcaption></figure>
+<p>An address is the root of a hash tree of spending conditions. The spender reveals one condition and satisfies it; the others stay hidden. Instead of a scripting language there are a few building blocks, which can be combined: signatures (m of n, up to 15 keys), an earliest time, a waiting time after receipt, and secret codes. Two more serve the second layer: outputs fixed in advance, and numbered channel states of which a later one replaces an earlier one.</p>
+<figure>{{address}}<figcaption><b>Figure 3.</b> An example address. A standard wallet address contains only the everyday and backup keys. The other conditions show what the format allows.</figcaption></figure>
+<h3>Quiet clock</h3>
+<p>These times are not counted in blocks but by a clock in every header. It ticks with each block as long as the median size of the last eleven blocks stays below three quarters of the limit. While blocks are full, it ticks only with every eighth. Deadlines therefore stretch by themselves when very many people have to get something into the chain at once. Speeding the clock up during such a time does not take a majority: a miner with 30% of the computing power who builds only empty blocks makes it run one and a half times as fast, with 40% almost three times. It never ticks more than once per block. Slowing it down means paying for full blocks all the time, and makes waiting times at most eight times as long.</p>
+<h3>Backup key</h3>
+<p>SLH-DSA relies only on hash functions, not on lattices as ML-DSA does. If ML-DSA were broken, coins could still be moved with the backup key, provided the network disables ML-DSA in time. The plan is a new version that stops accepting ML-DSA from an announced block. Everyone decides for themselves whether to install it. Coins on wallet addresses can still be moved with the backup key, without a deadline. An emergency payment takes about 8,140 bytes. Shared accounts and channels have a backup way too, but there everyone who is needed has to take part. The switch-off itself has not been built.</p>
+<h3>Privacy</h3>
+<p>The wallet uses a new address for every payment and for all change. This makes it harder to link payments but not impossible. Spending from several addresses at once shows that they belong together. A light wallet also has to ask for its coins, so the node that answers learns which addresses belong together. A wallet with its own node does not ask.</p>
+
+<h2>4. Proof of work</h2>
+<p>RandomX runs randomly generated programs and needs a large amount of memory, which suits general-purpose processors. Marbles keeps its parameters and changes only a salt, so that work done for other coins does not count here. The key changes every 2,048 blocks.</p>
+<p>This reduces the advantage of specialised hardware. It does not stop anyone from owning or renting a large number of ordinary computers.</p>
+<p>Difficulty follows a fixed schedule that starts at block 1. Every two hours of delay halve it, and every two hours of lead double it. A timestamp must be later than the median of the previous eleven blocks and at most three minutes in the future.</p>
+
+<h2>5. Choosing the chain</h2>
+<p>The valid chain with the most work wins. This is safe only while honest miners hold the majority of computing power.</p>
+<p>Nodes add a brake against surprise rewrites. A stronger chain that would replace more than 10 blocks must first stay publicly ahead for three times the period it rewrites, but never longer than 24 hours. A chain with at least ten times the work is accepted at once, unless the node itself watched more than 10 of the replaced blocks arrive. On a small network a single server can reach ten times the work.</p>
+<figure>{{brake}}<figcaption><b>Figure 4.</b> How long a competing chain must stay ahead before nodes accept it. Up to 10 blocks there is no wait.</figcaption></figure>
+<p>The brake gives merchants time and a warning. <b>It does not stop a lasting majority.</b> In our simulation, an attacker with twice the honest computing power still succeeds, only later. There is a cost as well: after a six-hour split into two equal halves, the network needed a median of 12 hours to agree again, and more than 76 hours in 5% of runs. The brake is local policy, not a consensus rule.</p>
+
+<h2>6. Money supply</h2>
+<p>Each block pays out 1/2<sup>23</sup> of the coins not yet issued, recalculated about once a day. The reward falls smoothly and halves roughly every eleven years. Because every payout comes from the remainder, the cap cannot be exceeded.</p>
+<figure>{{emission}}<figcaption><b>Figure 5.</b> Planned issuance, calculated with the integer arithmetic of the consensus rules and assuming one block per minute.</figcaption></figure>
+<p><b>No coins created in advance.</b> The first block contains none, and neither founders nor developers receive a share or a tax. Every coin is mined after launch under the same rules for everyone. The launch will be announced beforehand so that others can mine from the first block.</p>
+<p><b>An open question.</b> As the reward falls, fees must pay for a growing part of the network's security. Nobody knows whether this will be enough. Bitcoin faces the same question.</p>
+
+<h2>7. Light wallets</h2>
+<p>A node can prove which coins belong to an address and cannot leave any out. The light wallet asks up to eight nodes in different parts of the internet. If they agree, it checks the work of the most recent blocks. If they disagree, it finds the last block they share and tests the branch that claims more work. If that fails, the next candidate follows.</p>
+<figure>{{light}}<figcaption><b>Figure 6.</b> Settling a dispute (schematic, not to scale).</figcaption></figure>
+<p>This rests on two assumptions: at least one of the nodes is honest, and most miners accept only valid payments. A full node needs neither to detect an invalid payment. The nodes that are asked also learn which addresses belong together.</p>
+<p>In a test on a desktop PC the first synchronisation took 5 seconds and later ones about 0.5 seconds. A dispute over a long chain is estimated to take up to 45 seconds of computation.</p>
+
+<h2>8. Marble Run, the second layer</h2>
+<p>The second layer is called Marble Run: built once, and every payment rolls to its destination at once.</p>
+<p>Two people deposit money once at a shared address. From then on they only change how it is divided, instantly and without a block. Every new division carries a higher number. If one of them publishes an outdated division, anyone holding a newer one can replace it within a waiting period. Nobody loses the deposit because of an old backup, but someone has to notice in time.</p>
+<figure>{{channel}}<figcaption><b>Figure 7.</b> A payment channel between A and B. Fees are left out.</figcaption></figure>
+<p>Strangers pay each other through hosts. A host is any node that stays online and commits some of its own coins. Each hop locks the amount with the same secret code, which only the recipient can release, so a host can delay a payment but cannot keep it. Each host charges 0.05 percent, never more than 0.05 MRBLS. The wallet shows two amounts: the vault on the chain, for which the 24 words are always enough, and Marble Run for small payments. Only what the owner tops up goes in, at first no more than 25 MRBLS, spread over two hosts. Received instant payments add to it. Somebody who tops up nothing is paid on the chain. If a host hears nothing from a customer for 30 days, it pays them out by itself. A bill also contains an ordinary address, so the same bill is paid on the chain if no instant route exists.</p>
+<p>So that somebody new can receive right away, the host deposits money as well, for up to 64 customers at once. The address of that deposit is the root of a tree of fixed payouts with one channel at each leaf. Every customer checks the path to their own channel and can take it without the host. A customer who gives up a place receives the same balance in another channel, and reveals a code by doing so. Once the host knows all the codes, it reclaims the whole tree with a single signature. Deposit and reclaim together take less than 350 bytes per channel, compared with about 11,000 for a separate one. The customer's own deposit remains a separate entry in the chain. If the recipient's app is closed, the host can hold a small payment for up to a day without being able to redeem it.</p>
+<p>The first call to an unknown host uses ML-KEM-768 (FIPS 203) to agree on a key. A watcher can store the newest division in encrypted form and publish it when the owner is offline. It can read the division only once an outdated one appears, and it cannot redirect money.</p>
+<p><b>It is not ready for real money.</b> Nobody independent has reviewed it yet. A wallet's two hosts watch each other, but if both belong to the same operator, somebody who stays offline longer than the waiting period of three days relies on that operator. Each host keeps an encrypted package that lets the 24 words recover all of the wallet's channels, but at least one host must still be reachable. If very many people leave at once, the quiet clock stretches the waiting period. That is enough for about 2.3 million channels if nobody else uses the chain and no miner works against it with empty blocks. Backup keys close a channel only if both sides take part.</p>
+
+<h2>9. Network</h2>
+<p>Nodes pass on blocks, payments and the addresses of other public nodes. A home node is not announced to others, but every node it connects to sees its internet address. Its own payments therefore travel through Tor, which the apps bring along: the node keeps them to itself until they come back from others. The host of an instant payment does not see the internet address either. If Tor does not respond, the app asks before sending directly. A node can also send all traffic through Tor and be reachable at an onion address.</p>
+<p>Newcomers find their first contacts through a list of entry nodes in the program. These have no special rights: they are asked only while too few other nodes are known, and anyone can name their own or leave the list out. To notice isolation, a node briefly visits a random other node every few minutes and compares chains. One honest contact is enough.</p>
+<p>Nodes also relay a signed notice that a new version exists. It carries only the version number; the text and the address are fixed in the program. Nothing installs itself: only after a click does the wallet download the new version from the website, and it replaces itself only if the checksum is signed with the same key. Control of the website alone, or of the key alone, is not enough to spread a false program. Control of both would be, so several people should have to sign before real money is involved.</p>
+
+<h2>10. Changing the rules</h2>
+<p>A new rule ships in a new software version that everyone is free to install or ignore. The planned procedure is as follows: miners signal readiness in their blocks. If 90% of blocks within two weeks do so, the rule takes effect four weeks later. If this does not happen within a year, the proposal expires. The signalling field exists; the counting will be built with the first change.</p>
+<p>New rules should only add to or tighten existing ones, and version numbers are reserved for this purpose. The supply cap cannot be loosened this way, because every node rejects excess coins regardless of what miners signal. Nobody can prevent others from starting a separate chain with different rules.</p>
+
+<h2>11. Comparison with Bitcoin</h2>
+<table><tr><th></th><th>Marbles</th><th>Bitcoin</th></tr>
+<tr><td>Mining</td><td>ordinary processors</td><td>specialised hardware</td></tr><tr><td>Block interval</td><td>1 minute</td><td>10 minutes</td></tr>
+<tr><td>On-chain payments per second</td><td>about 3</td><td>about 3 to 7, depending on the payment</td></tr>
+<tr><td>Size of a simple payment</td><td>about 5.5 kB</td><td>a few hundred bytes</td></tr>
+<tr><td>Signatures</td><td>designed to resist quantum computers</td><td>vulnerable to large quantum computers</td></tr>
+<tr><td>Header commits to unspent coins</td><td>yes</td><td>no</td></tr><tr><td>Computing power</td><td>tiny</td><td>very large</td></tr>
+<tr><td>Track record</td><td>test network</td><td>in use since 2009</td></tr><tr><td>Independent review</td><td>none</td><td>extensive</td></tr></table>
+<p>Faster blocks bring a faster first confirmation, not more security per block. What counts is the work behind them.</p>
+
+<h2>12. Testing</h2>
+<p>A suite of about 400 automated tests covers the rules, the network, the wallets and instant payments. It includes attacks on running nodes, randomly damaged messages, proofs and files, and random chains whose balances are checked by a second, simpler calculation. In the second layer, simulated customers and hosts break the protocol at random, two customers also in collusion, and an honest host or customer must not lose any money beyond fees. In a separate long-running test, five nodes mine and pay while being killed at random.</p>
+<p>These tests found real bugs, which have been fixed. Most of the code, the tests and this paper were written by an AI model under the direction of one person, so shared misconceptions may remain undetected. Independent review is therefore a condition for launch.</p>
+
+<h2>13. Known risks</h2>
+<ul><li><b>Little computing power.</b> A majority attack on a young network is cheap.</li>
+<li><b>Young cryptography.</b> Lattice-based signatures have a shorter track record than those used by Bitcoin. A quantum algorithm published in November 2026 speeds up attacks on related lattices of very large dimension. Reviewers put its cost against ML-DSA far out of reach, but expect improvements. Marbles therefore uses ML-DSA-65, one level above the smallest, and keeps the hash-based backup key. A general break of lattices would defeat every ML-DSA level.</li>
+<li><b>Isolated nodes.</b> Someone who controls all of a node's connections can withhold blocks from it. The entry list has only one node so far.</li>
+<li><b>Mining pools.</b> Large pools can concentrate power even with ordinary processors. There is no plan for this yet.</li>
+<li><b>Second layer.</b> Hosts must commit coins, so traffic could concentrate among a few large ones.</li>
+<li><b>Software bugs.</b> They are possible, as in any software.</li>
+<li><b>Law.</b> Regulatory duties and the name have not been reviewed.</li></ul>
+
+<h2>14. Before launch</h2>
+<ol><li>Several days of operation across multiple machines</li><li>Independent confirmation of the signature schemes, and a rehearsal of disabling ML-DSA on the test network</li><li>Independent review of the rules, cryptography and network code</li><li>Enough participants who are independent of one another</li><li>Legal review</li></ol>
+<p>There is deliberately no date.</p>
+
+<h2>References</h2>
+<ol class="refs"><li>S. Nakamoto, <a href="https://bitcoin.org/bitcoin.pdf">Bitcoin: A Peer-to-Peer Electronic Cash System</a>, 2008.</li>
+<li>NIST, <a href="https://csrc.nist.gov/pubs/fips/204/final">FIPS 204: Module-Lattice-Based Digital Signature Standard</a>, 2024.</li>
+<li>NIST, <a href="https://csrc.nist.gov/pubs/fips/205/final">FIPS 205: Stateless Hash-Based Digital Signature Standard</a>, 2024.</li>
+<li><a href="https://github.com/tevador/RandomX">RandomX</a>, proof-of-work algorithm optimised for general-purpose CPUs.</li>
+<li>J. Poon and T. Dryja, <a href="https://lightning.network/lightning-network-paper.pdf">The Bitcoin Lightning Network</a>, 2016.</li>
+<li>C. Decker, R. Russell and O. Osuntokun, <a href="https://blockstream.com/eltoo.pdf">eltoo: A Simple Layer2 Protocol for Bitcoin</a>, 2018.</li>
+<li>NIST, <a href="https://csrc.nist.gov/pubs/fips/203/final">FIPS 203: Module-Lattice-Based Key-Encapsulation Mechanism Standard</a>, 2024.</li>
+<li>Trail of Bits, <a href="https://blog.trailofbits.com/2026/12/01/answering-your-questions-about-anthropics-lattice-cryptography-results/">Answering your questions about Anthropic's lattice cryptography results</a>, 2026.</li></ol>
+</body></html>

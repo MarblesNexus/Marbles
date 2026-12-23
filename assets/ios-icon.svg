@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="100 100 824 824">
+<defs>
+<linearGradient id="tile" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#252A4A"/><stop offset="1" stop-color="#0E1020"/></linearGradient>
+<radialGradient id="shade"><stop offset="0" stop-color="#000" stop-opacity=".55"/><stop offset="1" stop-color="#000" stop-opacity="0"/></radialGradient>
+<linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1F6BFF"/><stop offset=".5" stop-color="#5A3DF0"/><stop offset="1" stop-color="#A020E0"/></linearGradient>
+<radialGradient id="e" cx=".42" cy=".38" r=".62"><stop offset=".6" stop-color="#1A0B5E" stop-opacity="0"/><stop offset="1" stop-color="#1A0B5E" stop-opacity=".55"/></radialGradient>
+<linearGradient id="a" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#7FE3FF"/><stop offset="1" stop-color="#3D8BFF"/></linearGradient>
+<linearGradient id="b" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#C58CFF"/><stop offset="1" stop-color="#F0B8FF"/></linearGradient>
+</defs>
+<rect x="100" y="100" width="824" height="824" fill="url(#tile)"/>
+<ellipse cx="512" cy="806" rx="230" ry="42" fill="url(#shade)"/>
+<g transform="translate(512 500) scale(1.44)">
+<circle r="200" fill="url(#g)"/><circle r="200" fill="url(#e)"/>
+<g transform="rotate(32)">
+<path d="M0 -156C-50 -60 -215 60 0 156C-265 60 -150 -60 0 -156Z" fill="url(#a)"/>
+<path d="M0 -156C215 -60 50 60 0 156C150 60 265 -60 0 -156Z" fill="url(#b)"/>
+<path d="M0 -156C150 -60 -50 60 0 156C-150 60 50 -60 0 -156Z" fill="#fff"/>
+</g>
+<path d="M-168 -66A180 180 0 0 1 -86 -158" fill="none" stroke="#fff" stroke-width="13" stroke-linecap="round" opacity=".9"/>
+</g>
+</svg>

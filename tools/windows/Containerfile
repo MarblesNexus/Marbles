@@ -1,0 +1,2 @@
+FROM registry.fedoraproject.org/fedora:45
+RUN dnf -y --setopt=install_weak_deps=False install mingw64-gcc-c++ mingw64-winpthreads-static cmake make gcc gcc-c++ && dnf clean all

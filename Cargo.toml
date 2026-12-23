@@ -1,0 +1,33 @@
+[package]
+name = "marbles"
+version = "0.7.3"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+argon2 = "0.6.0"
+bip39 = "3.0.0"
+chacha20poly1305 = { version = "0.11.0", default-features = false, features = ["alloc"] }
+fips203 = { version = "0.5.0", default-features = false, features = ["ml-kem-768", "default-rng"] }
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65", "default-rng"] }
+fips205 = { version = "0.5.0", default-features = false, features = ["slh-dsa-sha2-128s", "default-rng"] }
+getrandom = "0.4.4"
+hex = "0.4.3"
+libc = "0.2.192"
+marbles-tor = { path = "tor" }
+mio = { version = "1.2.6", features = ["net", "os-poll"] }
+qrcode = { version = "0.15.0", default-features = false }
+randomx-rs = { version = "1.6.0", path = "vendor/randomx-rs" }
+ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
+redb = "5.0.1"
+rpassword = "7.5.5"
+sha2 = "0.11.3"
+zeroize = "1.9.2"
+
+# Krypto-Bibliotheken auch in Debug-/Testläufen optimieren.
+[profile.dev.package."*"]
+opt-level = 3
+
+[profile.release]
+overflow-checks = true
+strip = true
