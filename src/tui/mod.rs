@@ -191,8 +191,9 @@ struct Run {
     done: usize,
     auto: bool,
     most: u64,
+    /// Groß zu zeigen: Tresor und Marble Run, wenn alles angekommen ist.
+    goal: [u64; 2],
     says: String,
-    road: String,
     /// Name und Satz.
     note: Option<(String, String)>,
     /// Was hinter der Uhr steht. Leer: Alles ist frei.
@@ -335,7 +336,7 @@ impl View {
                     v.run = Run { vault: n(1), inside: n(2), moving: n(3), down: s(4) == "down", done, auto: n(7) == 1, most: n(9), ..Run::default() };
                 }
                 "says" => v.run.says = parts[1..].join(" "),
-                "road" => v.run.road = parts[1..].join(" "),
+                "goal" => v.run.goal = [n(1), n(2)],
                 "clock" => v.run.clock.push(parts[1..].join(" ")),
                 "note" => v.run.note = Some((s(1), parts.get(3..).unwrap_or_default().join(" "))),
                 "hint" => v.hints.extend(Hint::parse(line.split_once(' ').unwrap_or_default().1)),

@@ -287,11 +287,12 @@ pub struct Run {
     pub auto: bool,
     /// So viel lässt sich noch aufladen.
     pub most: u64,
-    /// Fertige Sätze: unter Marble Run, zum Weg und ein Hinweis mit Namen und Betrag für den Tresor.
+    /// Groß zu zeigen: Tresor und Marble Run, wenn alles angekommen ist.
+    pub goal: [u64; 2],
+    /// Fertige Sätze: unter Marble Run und ein Hinweis mit Namen und Betrag für den Tresor.
     pub says: String,
-    pub road: String,
     pub note: Option<(String, u64, String)>,
-    /// Was hinter der Uhr steht. Leer: Alles ist frei.
+    /// Was hinter der Uhr steht. Leer: Alles ist schon frei.
     pub clock: Vec<String>,
 }
 
@@ -374,7 +375,7 @@ impl Snapshot {
                     s.run = Run { vault: int(1), inside: int(2), moving: int(3), down: word(4) == "down", part: part.clamp(0.0, 1.0), auto: int(7) == 1, most: int(9), ..Run::default() };
                 }
                 ("says", _) => s.run.says = w[1..].join(" "),
-                ("road", _) => s.run.road = w[1..].join(" "),
+                ("goal", _) => s.run.goal = [int(1), int(2)],
                 ("clock", _) => s.run.clock.push(w[1..].join(" ")),
                 ("note", _) => s.run.note = Some((word(1).into(), int(2), w.get(3..).unwrap_or_default().join(" "))),
                 ("tor", _) => s.hidden = Some(["on", "failed"].contains(&word(1))),
@@ -410,11 +411,6 @@ impl Snapshot {
     /// Alles, was sich gerade ausgeben lässt, sofort oder über die Kette.
     pub fn spendable(&self) -> u64 {
         self.available + self.instant.balance
-    }
-
-    /// Gehört dem Nutzer, lässt sich aber gerade nicht ausgeben.
-    pub fn tied(&self) -> u64 {
-        self.together().saturating_sub(self.spendable())
     }
 
     /// Gibt es in diesem Netz Marble Run?

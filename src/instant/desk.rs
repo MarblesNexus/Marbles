@@ -104,17 +104,21 @@ fn purse_of(view: &str) -> [u64; 2] {
     [free.min(all), all.saturating_sub(free)]
 }
 
-/// Was hinter der Uhr steht. Groß zeigen die Apps nur, was jetzt ausgegeben werden kann: `balance` im Tresor und das
-/// Guthaben aus `instant`. Der Rest bis zur Summe aus `run` ist gebunden, und hier steht, warum und wie lange.
-fn clock(view: &str, first: &str, run: &str, after: Option<&str>) -> Vec<String> {
+/// Was die Apps groß zeigen: `goal TRESOR RUN`, der Stand, wenn alles angekommen ist. Er gilt vom Klick an, was dafür noch
+/// läuft, geht im Hintergrund. Weicht davon ab, was jetzt schon frei ist, sagt es `clock TEXT` hinter der kleinen Uhr.
+fn goal(view: &str, first: &str, run: &str, after: Option<&str>) -> Vec<String> {
     let numbers = |text: &str| text.split(' ').map(|w| w.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
     let (run, first) = (numbers(run), numbers(first));
     let [free, soon] = purse_of(view);
     let at = |list: &[u64], n: usize| list.get(n).copied().unwrap_or(0);
-    let (all, moving) = (at(&run, 1) + at(&run, 2) + at(&run, 3), at(&run, 3));
-    let rest = all.saturating_sub(free + at(&first, 2) + soon);
-    let after = after.map(numbers).filter(|_| moving > 0).map(|a| [at(&a, 0).min(all), at(&a, 1), at(&a, 2)]);
-    words::run_clock(soon, rest, moving, after.map(|[inside, from, to]| ([all - inside, inside], [from, to]))).into_iter().map(|text| format!("clock {text}")).collect()
+    let (all, moving, quick) = (at(&run, 1) + at(&run, 2) + at(&run, 3), at(&run, 3), at(&first, 2));
+    let after = after.map(numbers).filter(|_| moving > 0);
+    let inside = after.as_ref().map_or(quick, |a| at(a, 0)).min(all);
+    // Wechselgeld ist mit dem nächsten Block wieder da.
+    let span = after.map(|a| [at(&a, 1), at(&a, 2)]).or((soon > 0).then_some([1, 1]));
+    let mut lines = vec![format!("goal {} {inside}", all - inside)];
+    lines.extend(span.into_iter().flat_map(|span| words::run_clock(free, quick, span)).map(|text| format!("clock {text}")));
+    lines
 }
 
 /// Was im Tresor und in Marble Run liegt: `run TRESOR DRIN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS HÖCHSTENS`.
@@ -132,19 +136,15 @@ fn sides(view: &str, first: &str, run: &str) -> String {
     format!("run {} {run} {most}", all.saturating_sub(inside + moving))
 }
 
-/// Dazu fertige Sätze, damit alle Apps dasselbe sagen: `says` steht unter Marble Run, `road` beschreibt, was unterwegs
-/// ist, und `note NAME BETRAG` bietet an, so viel in den Tresor zu holen.
+/// Dazu fertige Sätze, damit alle Apps dasselbe sagen: `says` steht unter Marble Run, und `note NAME BETRAG` bietet an, so viel in den Tresor zu holen.
 fn speak(run: &str, state: &str) -> Vec<String> {
     let w: Vec<_> = run.split(' ').collect();
     let number = |n: usize| w.get(n).and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
-    let (inside, moving, down, left) = (number(2), number(3), w.get(4) == Some(&"down"), number(5));
+    let (inside, moving, down) = (number(2), number(3), w.get(4) == Some(&"down"));
     if state == "none" {
         return vec![];
     }
     let mut lines = vec![format!("says {}", words::run_says(state, inside, (moving > 0).then_some(down)))];
-    if moving > 0 {
-        lines.push(format!("road {}", words::run_road(moving, down, left)));
-    }
     let name = w.get(8).copied().unwrap_or_default();
     lines.extend(words::run_note(name, inside).map(|(units, text)| format!("note {name} {units} {text}")));
     lines
@@ -210,10 +210,9 @@ fn merge(view: &str, overview: &str, own: &[String]) -> String {
     let (run, state) = (lines[lines.len() - 1].clone(), value(first, "instant"));
     lines.extend(speak(&run, &state));
     if state != "none" {
-        let clock = clock(view, first, &run, more.lines().find_map(|l| l.strip_prefix("after ")));
         // Dasselbe steht hinter der Uhr.
-        lines.retain(|l| clock.is_empty() || !l.starts_with("hint info pending "));
-        lines.extend(clock);
+        lines.retain(|l| !l.starts_with("hint info pending "));
+        lines.extend(goal(view, first, &run, more.lines().find_map(|l| l.strip_prefix("after "))));
     }
     lines.join("\n")
 }
@@ -639,6 +638,12 @@ impl Desk {
         if self.is_shifting() {
             return Err(words::still_moving(free));
         }
+        // Die App zeigt das Wechselgeld schon, ausgeben lässt es sich erst mit dem nächsten Block. Ist keines unterwegs, hilft
+        // auch kein Warten.
+        let soon = purse_of(&(self.node)("view")?)[1];
+        if soon > 0 && units <= free + soon {
+            return Err(words::still_bound(free));
+        }
         let near = self.running().and_then(|s| s.state().ok()).map_or(0, |state| value(&state, "near").parse().unwrap_or(0));
         if near > 0 && units <= free + near { Ok((COLLECT_FIRST.into(), None)) } else { Err(words::TOO_MUCH.into()) }
     }
@@ -794,10 +799,10 @@ mod tests {
         assert!(merged.contains("\nmove self 8 800 7 1 bb\n") && !merged.contains(" aa"), "{merged}");
         assert!(merge(view, "instant locked 0 0 0 0 0", &["bb".into()]).contains("\nmove out 8 800 7 1 bb\n"));
         let paid_out = "chain 9 900\nwait in 5 0 dd warn x\nhint info announced 5 Marbles";
-        assert_eq!(merge(paid_out, "instant ready 5 0 0 0 0", &["dd".into()]), "chain 9 900\ninstant ready 5 0 0 0 0\nrun 5 0 0 up 0 0 0 - 0\nsays Lade auf, dann bezahlst du in Sekunden.");
+        assert_eq!(merge(paid_out, "instant ready 5 0 0 0 0", &["dd".into()]), "chain 9 900\ninstant ready 5 0 0 0 0\nrun 5 0 0 up 0 0 0 - 0\nsays Lade auf, dann bezahlst du in Sekunden.\ngoal 0 5");
         assert!(merge(paid_out, "instant ready 5 0 0 0 0", &[]).contains("hint info announced"));
         assert!(merged.contains("unpaid zz\ninstant ready 5 0 0 0 0\nrun "));
-        assert_eq!(merge("chain 9 900", "instant ready 5 0 0 0 0\npayment 1 in 4 0 1", &[]).lines().count(), 5);
+        assert_eq!(merge("chain 9 900", "instant ready 5 0 0 0 0\npayment 1 in 4 0 1", &[]).lines().count(), 6);
     }
 
     /// Was unterwegs ist, steht oben, was ungeklärt ist, zu seiner Zeit. Und was auf der Kette schon zu sehen ist, steht nicht
@@ -850,23 +855,22 @@ mod tests {
         assert!(run(2, "0 0 0", NOTHING).ends_with(&format!(" - {}", 2 * COIN - SPARE)));
     }
 
-    /// Die Uhr erklärt genau das, was zwischen „jetzt frei“ und der Summe fehlt.
+    /// Groß steht vom Klick an der Endstand. Die Uhr sagt nur, was davon jetzt schon frei ist und wie lange es dauert.
     #[test]
-    fn the_clock_explains_what_is_missing() {
+    fn the_goal_counts_from_the_first_click() {
         let c = |n: u64| (n * COIN).to_string();
-        let text = |view: &str, first: &str, run: &str, after: Option<&str>| clock(view, first, &sides(view, first, run), after).join("|");
+        let text = |view: &str, first: &str, run: &str, after: Option<&str>| goal(view, first, &sides(view, first, run), after).join("|");
         // Ruhe: keine Uhr.
-        assert_eq!(text(&format!("balance {} 0 0", c(30)), &format!("instant ready {} 0 0 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5)), None), "");
-        // Nur Wechselgeld.
+        assert_eq!(text(&format!("balance {} 0 0", c(30)), &format!("instant ready {} 0 0 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5)), None), format!("goal {} {}", c(30), c(5)));
+        // Nur Wechselgeld: Der Tresor fällt nicht kurz auf null.
         let change = text(&format!("balance 0 0 {}\nwait out {} 0 id info x", c(10), c(4)), "instant empty 0 0 0 0 0", NOTHING, None);
-        assert_eq!(change, "clock 6,00 Marbles sind kurz gebunden und mit dem nächsten Block wieder verfügbar.");
+        assert_eq!(change, format!("goal {} 0|clock Jetzt schon frei: 0,00 Marbles im Tresor und 0,00 in Marble Run.|clock Der Rest folgt in etwa 1 Minute.", c(6)));
         // 9 liegen drin, 2 sollen hinaus: Der neue Platz hält 7 fest.
         let part = text(&format!("balance {} 0 0", c(20)), &format!("instant ready {} {} 0 0 0", c(9), c(7)), &format!("{} {} down 4 10 0 -", c(7), c(2)), Some(&format!("{} 6 26", c(7))));
-        assert!(part.starts_with("clock 7,00 Marbles sind gebunden, bis alles angekommen ist.|clock Das ist mehr"), "{part}");
-        assert!(part.ends_with("|clock Fertig in etwa 6 bis 26 Minuten.|clock Danach liegen etwa 29,00 Marbles im Tresor und 7,00 in Marble Run."), "{part}");
-        // Beide Plätze offen: Nichts ist gebunden, aber es bleibt nicht so.
+        assert_eq!(part, format!("goal {} {}|clock Jetzt schon frei: 20,00 Marbles im Tresor und 9,00 in Marble Run.|clock Der Rest folgt in etwa 6 bis 26 Minuten.", c(29), c(7)));
+        // Beide Plätze offen: Gezeigt wird, was bleibt.
         let both = text(&format!("balance {} 0 0", c(20)), &format!("instant ready {} 0 0 0 0", c(70)), &format!("{} {} up 0 10 0 -", c(45), c(25)), Some(&format!("{} 2 9", c(25))));
-        assert_eq!(both, "clock Fertig in etwa 2 bis 9 Minuten.|clock Danach liegen etwa 65,00 Marbles im Tresor und 25,00 in Marble Run.");
+        assert!(both.starts_with(&format!("goal {} {}|", c(65), c(25))), "{both}");
     }
 
     #[test]

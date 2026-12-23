@@ -163,50 +163,22 @@ pub fn run_says(state: &str, inside: u64, down: Option<bool>) -> &'static str {
     }
 }
 
-/// Was gerade zwischen Tresor und Marble Run unterwegs ist, und wie viele Blöcke es noch dauert.
-pub fn run_road(units: u64, down: bool, left: u64) -> String {
-    const HOUR: u64 = 60;
-    let units = number(rounded(units), Lang::De);
-    let (hours, days) = (left.div_ceil(HOUR), left.div_ceil(24 * HOUR));
-    match (down, left) {
-        (false, 0) => format!("{units} Marbles unterwegs zu Marble Run"),
-        (false, 1) => format!("{units} Marbles unterwegs zu Marble Run, noch etwa 1 Block"),
-        (false, _) => format!("{units} Marbles unterwegs zu Marble Run, noch etwa {left} Blöcke"),
-        (true, 0) => format!("{units} Marbles unterwegs in den Tresor"),
-        (true, 1) => format!("{units} Marbles unterwegs in den Tresor, noch etwa 1 Block"),
-        (true, 2..=100) => format!("{units} Marbles unterwegs in den Tresor, noch etwa {left} Blöcke"),
-        (true, 101..=2880) => format!("{units} Marbles unterwegs in den Tresor, noch etwa {hours} Stunden"),
-        (true, _) => format!("{units} Marbles unterwegs in den Tresor, noch etwa {days} Tage"),
-    }
-}
-
-/// Was hinter der Uhr steht. `soon`: Das gibt der nächste Block frei. `rest`: Das ist länger gebunden, bestellt war `moving`.
-/// `after`: So viel liegt am Ende im Tresor und in Marble Run, und in so vielen Blöcken frühestens und spätestens.
-pub fn run_clock(soon: u64, rest: u64, moving: u64, after: Option<([u64; 2], [u64; 2])>) -> Vec<String> {
+/// Was hinter der Uhr steht: So viel ist im Tresor und in Marble Run jetzt schon frei, der Rest folgt in so vielen Blöcken.
+pub fn run_clock(free: u64, quick: u64, [from, to]: [u64; 2]) -> Vec<String> {
     const HOUR: u64 = 60;
     let show = |units: u64| number(rounded(units), Lang::De);
-    let mut lines = vec![];
-    if soon > 0 {
-        lines.push(format!("{} Marbles sind kurz gebunden und mit dem nächsten Block wieder verfügbar.", show(soon)));
-    }
-    if rest > 0 {
-        lines.push(format!("{} Marbles sind gebunden, bis alles angekommen ist.", show(rest)));
-    }
-    // Gebühren machen noch keinen Unterschied, den man erklären müsste.
-    if rest > moving + COIN / 100 && after.is_some() {
-        lines.push(RUN_REBUILD.into());
-    }
-    if let Some(([vault, inside], [from, to])) = after {
-        lines.push(match (from, to) {
-            (_, 0..=1) => "Fertig in etwa 1 Minute.".into(),
-            (_, 2..=100) if from >= to => format!("Fertig in etwa {to} Minuten."),
-            (_, 2..=100) => format!("Fertig in etwa {from} bis {to} Minuten."),
-            (_, 101..=2880) => format!("Fertig in etwa {} Stunden.", to.div_ceil(HOUR)),
-            _ => format!("Fertig in etwa {} Tagen.", to.div_ceil(24 * HOUR)),
-        });
-        lines.push(format!("Danach liegen etwa {} Marbles im Tresor und {} in Marble Run.", show(vault), show(inside)));
-    }
-    lines
+    vec![format!("Jetzt schon frei: {} Marbles im Tresor und {} in Marble Run.", show(free), show(quick)), match (from, to) {
+        (_, 0..=1) => "Der Rest folgt in etwa 1 Minute.".into(),
+        (_, 2..=100) if from >= to => format!("Der Rest folgt in etwa {to} Minuten."),
+        (_, 2..=100) => format!("Der Rest folgt in etwa {from} bis {to} Minuten."),
+        (_, 101..=2880) => format!("Der Rest folgt in etwa {} Stunden.", to.div_ceil(HOUR)),
+        _ => format!("Der Rest folgt in etwa {} Tagen.", to.div_ceil(24 * HOUR)),
+    }]
+}
+
+/// Das Wechselgeld der letzten Zahlung ist noch in keinem Block.
+pub fn still_bound(free: u64) -> String {
+    format!("Gerade sind nur {} Marbles im Tresor frei. Mit dem nächsten Block geht wieder mehr, das dauert etwa eine Minute", number(rounded(free), Lang::De))
 }
 
 /// Warum der Tresor nicht reicht, obwohl er voller aussieht: Beim Umzug hält der neue Kanal schon Geld fest, und der alte
@@ -499,8 +471,7 @@ texts! {
     RUN_EMPTY = "Lade auf, dann bezahlst du in Sekunden.";
     RUN_COMING = "Gleich kannst du damit bezahlen.";
     RUN_LEAVING = "Wird ausgezahlt.";
-    RUN_REBUILD = "Das ist mehr, als du bewegst: Ein neuer Platz entsteht, bevor der alte schließt. So kannst du weiter sofort bezahlen.";
-    RUN_CLOCK = "Was gerade gebunden ist";
+    RUN_CLOCK = "Was jetzt schon frei ist";
     RUN_OFFLINE = "Gerade nicht erreichbar. Bezahlt wird solange aus dem Tresor.";
     RUN_MISSING = "Gerade nicht erreichbar. Lag hier früher Guthaben von dir, holt Marbles es zurück, sobald es geht.";
     LOAD = "Dauert etwa 10 Minuten und kostet weniger als 0,001 Marbles Netzgebühr. Lade nur auf, was du bald ausgibst: Geht dein Gerät verloren, genügen die 24 Wörter dafür nicht immer.";

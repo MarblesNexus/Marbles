@@ -357,6 +357,10 @@ impl Run<'_> {
             () => "-",
         };
         let auto = u8::from(self.pocket.plan.is_some_and(|p| p.auto));
+        // Alles soll hinaus: Die Anzeige wartet nicht, bis der erste Kanal wirklich schließt.
+        if self.pocket.leaving.is_some() && inside > 0 {
+            (moving, inside, after, down) = (moving + inside, 0, 0, true);
+        }
         let mut text = format!("{inside} {moving} {} {left} {whole} {auto} {note}", if down { "down" } else { "up" });
         if moving > 0 {
             let soonest = span[0].max(1);

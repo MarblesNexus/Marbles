@@ -326,7 +326,7 @@ struct Overview: View {
     }
 }
 
-/// Tresor, Marble Run und dazwischen die Murmel. Groß steht nur, was sich jetzt ausgeben lässt. Der Rest steht an der Uhr.
+/// Tresor, Marble Run und dazwischen die Murmel. Groß steht vom Klick an der Endstand, was dafür noch läuft, steht hinter der Uhr.
 private struct Sides: View {
     @Bindable var store: Store
     @State private var showsClock = false
@@ -336,16 +336,16 @@ private struct Sides: View {
         let isLocked = store.view.instant.state == .locked
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 0) {
-                pot(tr("Tresor"), Money.text(store.view.available, short: true), Phrase.vault.text)
+                pot(tr("Tresor"), Money.text(run.goal[0], short: true), Phrase.vault.text)
                 VStack(spacing: 10) {
                     Track(run: run).frame(width: 130, height: 24)
                     if !run.clock.isEmpty { clock }
                 }
                 .padding(.horizontal, 10)
-                pot("Marble Run", isLocked ? "–" : Money.text(store.view.instant.balance, short: true), run.says)
+                pot("Marble Run", isLocked ? "–" : Money.text(run.goal[1], short: true), run.says)
             }
             .fixedSize(horizontal: false, vertical: true)
-            if showsClock { ForEach(run.clock, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) } } else if !run.road.isEmpty { Text(run.road).foregroundStyle(.secondary) }
+            if showsClock { ForEach(run.clock, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) } }
             HStack {
                 if isLocked {
                     Button(tr("Entsperren")) { store.asking = .unlock }.buttonStyle(MainButton())
@@ -361,16 +361,12 @@ private struct Sides: View {
         }
     }
 
-    /// So viel ist gebunden. Ein Klick zeigt darunter, wie lange noch und was am Ende wo liegt.
+    /// Solange im Hintergrund noch etwas läuft. Ein Klick sagt, was jetzt schon frei ist.
     private var clock: some View {
-        Button { showsClock.toggle() } label: {
-            HStack(spacing: 5) {
-                Image(systemName: showsClock ? "clock.fill" : "clock")
-                if store.view.tied > 0 { Text(Money.text(store.view.tied, short: true)).monospacedDigit() }
-            }
-        }
-        .help(Phrase.runClock.text)
-        .accessibilityLabel(Phrase.runClock.text + (store.view.tied > 0 ? " " + Money.text(store.view.tied, short: true) : ""))
+        Button { showsClock.toggle() } label: { Image(systemName: showsClock ? "clock.fill" : "clock") }
+            .buttonStyle(.borderless)
+            .help(Phrase.runClock.text)
+            .accessibilityLabel(Phrase.runClock.text)
     }
 
     private func pot(_ title: String, _ amount: String, _ says: String) -> some View {

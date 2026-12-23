@@ -66,8 +66,10 @@ enum Preview {
                     store.view.hints = []
                     store.view.run = Run(vault: 23_280_000_000, inside: state == .ready ? 950_000_000 : 0, most: 1_550_000_000, says: (state == .ready ? Phrase.runReady : state == .locked ? .instantLocked : state == .opening ? .runComing : .runEmpty).text)
                     store.view.available = store.view.run.vault
-                    if run == "run-moving" { (store.view.run.moving, store.view.run.part, store.view.run.road) = (950_000_000, 0.6, tr("{} Marbles unterwegs zu Marble Run, noch etwa {} Blöcke", "9,50", 4))
-                        store.view.run.clock = [tr("{} Marbles sind gebunden, bis alles angekommen ist.", "9,50"), tr("Fertig in etwa {} Minuten.", 4), tr("Danach liegen etwa {} Marbles im Tresor und {} in Marble Run.", "232,80", "9,50")]
+                    store.view.run.goal = [store.view.run.vault, store.view.run.inside]
+                    if run == "run-moving" {
+                        (store.view.run.moving, store.view.run.part, store.view.run.goal[1]) = (950_000_000, 0.6, 950_000_000)
+                        store.view.run.clock = [tr("Jetzt schon frei: {} Marbles im Tresor und {} in Marble Run.", "232,80", "0,00"), tr("Der Rest folgt in etwa {} Minuten.", 4)]
                     }
                     if run == "run-load" { store.shift = .init(isDown: false, units: 1_000_000_000) }
                     if run == "run-unload" { store.shift = .init(isDown: true, units: 950_000_000) }

@@ -108,13 +108,12 @@ impl eframe::App for Preview {
                 "website" | "payment" => (10_00000000, 0),
                 _ => (9_50000000, 0),
             };
-            let vault = w.view.available;
+            let vault = w.view.available - moving;
             let says = words::run_says(state, inside, (moving > 0).then_some(false));
             let mut text = format!("instant {state} {inside} 0 0 1200000000 100000000\nrun {vault} {inside} {moving} up 4 10 0 - 1550000000\nsays {says}");
+            text += &format!("\ngoal {vault} {}", inside + moving);
             if moving > 0 {
-                text += &format!("\nroad {}", words::run_road(moving, false, 4));
-                let clock = words::run_clock(0, moving, moving, Some(([vault, moving], [4, 4])));
-                text += &clock.iter().map(|line| format!("\nclock {line}")).collect::<String>();
+                text += &words::run_clock(vault, inside, [4, 4]).iter().map(|line| format!("\nclock {line}")).collect::<String>();
             }
             if let Some((units, about)) = words::run_note("manual", inside).filter(|_| name == "run-note") {
                 text += &format!("\nnote manual {units} {about}");

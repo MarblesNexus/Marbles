@@ -69,43 +69,63 @@ fn what_arrives_while_loading_goes_to_the_vault() {
     side.quit();
 }
 
-/// Tresor, Marble Run und Uhr ergeben immer die Summe, und was die App als frei zeigt, lässt sich auch ausgeben. Am Ende liegt
-/// genau so viel da, wie die Uhr versprochen hat, auch wenn man zwischendurch bezahlt.
+/// Vom Klick an zeigt die App den Endstand, ohne Zwischenschritte, und genau so kommt es auch. Dazu ergibt beides zusammen immer
+/// alles, was dem Nutzer gehört.
 #[test]
-fn the_clock_keeps_its_word() {
-    let (homes, side, _, desk) = customer("clock", 4);
+fn the_display_jumps_to_the_end_at_once() {
+    let (homes, side, _, desk) = customer("goal", 4);
     let password = hex::encode(PASSWORD);
     let line = |l: &str| desk.line(l).unwrap();
     line(&format!("unlock {password}")).unwrap();
     mine(&homes, 4);
-    let clock = || -> Vec<String> { line("view").unwrap().lines().filter_map(|l| l.strip_prefix("clock ").map(Into::into)).collect() };
-    let calm = || shown(&desk)[2] == 0;
-    // Was `Danach liegen …` verspricht, auf zwei Stellen.
-    let promise = || {
-        let text = clock().into_iter().find(|t| t.starts_with("Danach")).expect("die Uhr sagt, wie es ausgeht");
-        let numbers: Vec<f64> = text.split(' ').filter_map(|w| w.replace('.', "").replace(',', ".").parse().ok()).collect();
-        [numbers[0], numbers[1]].map(|n| (n * 100.0).round() as u64 * M / 100)
-    };
-    let check = |when: &str| {
-        let ([vault, inside, moving], free, quick) = (shown(&desk), numbers(&desk, "balance")[0], numbers(&desk, "instant")[0]);
-        assert!(free + quick <= vault + inside + moving, "{when}: {:?}", line("view"));
-        assert!(clock().iter().any(|t| t.starts_with("Fertig in etwa")), "{when}: {:?}", clock());
-    };
-    for (order, wanted, paid) in [(load(6 * M), 6 * M, 0), (load(3 * M), 9 * M, 0), (format!("instant-unload 2 {password}"), 7 * M, 2)] {
+    let clock = || line("view").unwrap().lines().filter(|l| l.starts_with("clock ")).count();
+    let goal = || <[u64; 2]>::try_from(numbers(&desk, "goal ")).unwrap();
+    let near = |a: u64, b: u64| a.abs_diff(b) < M / 100;
+    let mut vault = goal()[0];
+    let all = format!("instant-unload all {password}");
+    for (order, step, inside, paid) in [(load(6 * M), -6, 6, 0), (load(3 * M), -3, 9, 0), (format!("instant-unload 2 {password}"), 2, 7, 2), (all, 7, 0, 0)] {
         line(&order).unwrap();
-        check("bestellt");
+        vault = vault.checked_add_signed(step * M as i64).unwrap();
+        let steady = |vault: u64| {
+            let ([a, b], shown) = (goal(), shown(&desk));
+            assert!(near(a, vault) && b == inside * M, "soll {vault} {inside}, zeigt {a} {b}: {:?}", run_line(&desk));
+            assert_eq!(a + b, shown.iter().sum::<u64>());
+        };
+        steady(vault);
+        assert_eq!(clock(), 2, "die Uhr sagt, dass noch etwas läuft");
         mine(&homes, 2);
-        check("unterwegs");
+        steady(vault);
         if paid > 0 {
+            // Der neue Platz ist schon bestellt, deshalb fehlt es am Ende im Tresor.
             assert_eq!(line(&format!("pay {} {password}", request(&side, "2"))).unwrap(), "paid");
+            vault -= paid * M;
         }
-        let [vault, inside] = promise();
-        assert_eq!(inside, wanted, "{:?}", clock());
-        mine_until(&homes, "der Auftrag", || calm() || { check("gleich da"); false });
+        mine_until(&homes, "der Auftrag", || shown(&desk)[2] == 0 || { steady(vault); false });
         mine(&homes, 2);
-        let now = shown(&desk);
-        assert!(now[0].abs_diff(vault) < 3 * M / 100 && now[1] == wanted, "versprochen {vault} {inside}, da ist {now:?}");
-        assert_eq!((clock(), numbers(&desk, "balance")[0], numbers(&desk, "instant")[0]), (vec![], now[0], now[1]), "alles ist frei");
+        steady(vault);
+        assert_eq!((clock(), numbers(&desk, "balance")[0], numbers(&desk, "instant")[0]), (0, goal()[0], goal()[1]), "alles ist frei");
     }
+    side.quit();
+}
+
+/// Wechselgeld steht gleich wieder im Tresor. Wer es zu früh ausgeben will, erfährt, wann es geht.
+#[test]
+fn change_stays_in_sight() {
+    let (homes, side, _, desk) = customer("change", 1);
+    let password = hex::encode(PASSWORD);
+    let line = |l: &str| desk.line(l).unwrap();
+    line(&format!("unlock {password}")).unwrap();
+    mine(&homes, 2);
+    let (before, to) = (numbers(&desk, "goal ")[0], homes[0].ask("address"));
+    let free = numbers(&desk, "balance")[0];
+    let most = free - 2 * M;
+    line(&format!("send {to} 1 {password}")).unwrap();
+    assert!(numbers(&desk, "goal ")[0].abs_diff(before - M) < M / 100, "{:?}", line("view"));
+    if numbers(&desk, "balance")[0] < most {
+        let why = line(&format!("check-pay {to} {}.{:08}", most / M, most % M)).unwrap_err();
+        assert!(why.contains("Mit dem nächsten Block"), "{why}");
+    }
+    mine(&homes, 1);
+    assert!(line(&format!("check-pay {to} {}.{:08}", most / M, most % M)).is_ok());
     side.quit();
 }

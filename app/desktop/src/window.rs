@@ -776,7 +776,7 @@ impl Window {
         }
     }
 
-    /// Tresor, Marble Run und dazwischen die Murmel. Groß steht nur, was sich jetzt ausgeben lässt. Der Rest steht an der Uhr.
+    /// Tresor, Marble Run und dazwischen die Murmel. Groß steht vom Klick an der Endstand, was dafür noch läuft, steht hinter der Uhr.
     fn sides(&mut self, ui: &mut Ui) {
         const GAP: f32 = 130.0;
         let run = self.view.run.clone();
@@ -795,21 +795,19 @@ impl Window {
         };
         ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
-            pot(ui, tr("Tresor"), short(self.view.available), tr(words::VAULT));
+            pot(ui, tr("Tresor"), short(run.goal[0]), tr(words::VAULT));
             let (track, _) = ui.allocate_exact_size(vec2(GAP, 118.0), Sense::hover());
             self.track(ui, track.shrink2(vec2(12.0, 0.0)), &run);
             if !run.clock.is_empty() {
                 self.clock_button(ui, track);
             }
-            pot(ui, "Marble Run", if locked { "–".into() } else { short(self.view.instant.balance) }, &run.says);
+            pot(ui, "Marble Run", if locked { "–".into() } else { short(run.goal[1]) }, &run.says);
         });
         ui.add_space(6.0);
         if self.clock {
             for line in &run.clock {
                 ui.label(line);
             }
-        } else if !run.road.is_empty() {
-            ui.weak(&run.road);
         }
         ui.horizontal(|ui| {
             if locked {
@@ -829,21 +827,14 @@ impl Window {
         self.shift_panel(ui, &run);
     }
 
-    /// Die Uhr unter der Murmel: So viel ist gebunden. Ein Klick zeigt darunter, wie lange noch und was am Ende wo liegt.
+    /// Die kleine Uhr unter der Murmel, solange im Hintergrund noch etwas läuft. Ein Klick sagt, was jetzt schon frei ist.
     fn clock_button(&mut self, ui: &mut Ui, track: Rect) {
-        let tied = self.view.tied();
-        let color = ui.visuals().text_color();
-        let amount = if tied > 0 { short(tied) } else { String::new() };
-        let label = ui.painter().layout_no_wrap(amount.clone(), FontId::proportional(13.0), color);
-        let gap = if tied > 0 { 6.0 } else { 0.0 };
-        let size = vec2(16.0 + gap + label.size().x + 16.0, 26.0);
-        let rect = Rect::from_center_size(track.center() + vec2(0.0, 36.0), size);
+        let rect = Rect::from_center_size(track.center() + vec2(0.0, 36.0), vec2(28.0, 28.0));
         let response = ui.interact(rect, ui.scope_id().with("uhr"), Sense::click()).on_hover_text(tr(words::RUN_CLOCK));
-        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{} {amount}", tr(words::RUN_CLOCK))));
+        response.widget_info(|| WidgetInfo::labeled(Role::Button, true, tr(words::RUN_CLOCK)));
         let style = if self.clock { ui.visuals().widgets.active } else { *ui.style().interact(&response) };
-        ui.painter().rect(rect, 13, style.weak_bg_fill, style.bg_stroke, StrokeKind::Inside);
-        icon(ui.painter(), rect.left_center() + vec2(16.0, 0.0), Icon::Clock, style.text_color());
-        ui.painter().galley_with_override_text_color(pos2(rect.left() + 24.0 + gap, rect.center().y - label.size().y / 2.0), label, style.text_color());
+        ui.painter().rect(rect, 14, style.weak_bg_fill, style.bg_stroke, StrokeKind::Inside);
+        icon(ui.painter(), rect.center(), Icon::Clock, style.text_color());
         if response.clicked() {
             self.clock = !self.clock;
         }

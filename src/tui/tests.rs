@@ -213,13 +213,13 @@ fn vault_and_marble_run_in_the_terminal() {
         a.app.prompt = None;
         a.app.note = None;
     };
-    let full = "instant ready 1200000000 0 0 5 0\nrun 24230000000 1200000000 0 up 0 0 0 - 1300000000\nsays Bezahlen und empfangen in Sekunden.";
+    let full = "instant ready 1200000000 0 0 5 0\nrun 24230000000 1200000000 0 up 0 0 0 - 1300000000\nsays Bezahlen und empfangen in Sekunden.\ngoal 24230000000 1200000000";
     show(full, None, &["Zusammen", "Tresor 242,30", "Marble Run 12,00", "in Sekunden", "aufladen", "auszahlen"]);
     show(full, Some(KeyCode::Char('o')), &["Marble Run aufladen", "höchstens 25", "Wie viele"]);
     show(full, Some(KeyCode::Char('p')), &["In den Tresor auszahlen", "Leer heißt alles"]);
     show("instant locked 0 0 0 0 0\nrun 24230000000 0 0 up 0 0 0 - 0\nsays x", Some(KeyCode::Char('i')), &["gehen kleine Beträge", "entsperren"]);
-    let moving = "instant opening 0 5 0 0 0\nrun 24230000000 0 500000000 up 4 10 0 - 0\nclock Fertig in etwa 4 Minuten.\nsays Gleich kannst du damit bezahlen.\nroad 5,00 Marbles unterwegs zu Marble Run, noch etwa 4 Blöcke\nnote failed 0 Das ging gerade nicht";
-    show(moving, None, &["●", "Tresor 242,30", "◷ 5,00", "Fertig in etwa 4 Minuten", "noch etwa 4 Blöcke", "Das ging gerade nicht", "verstanden"]);
+    let moving = "instant opening 0 5 0 0 0\nrun 24230000000 0 500000000 up 4 10 0 - 0\ngoal 24230000000 500000000\nclock Der Rest folgt in etwa 4 Minuten.\nsays Gleich kannst du damit bezahlen.\nnote failed 0 Das ging gerade nicht";
+    show(moving, None, &["●", "Tresor 242,30", "Marble Run 5,00", "◷", "Der Rest folgt in etwa 4 Minuten", "Das ging gerade nicht", "verstanden"]);
     // Aus der Menge wird ein Befehl, der nach dem Passwort fragt.
     let mut ask = |key: char, amount: &str| {
         a.app.view = View::parse(&format!("{base}{full}"));

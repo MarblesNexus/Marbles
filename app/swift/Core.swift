@@ -167,7 +167,7 @@ enum Phrase: String, CaseIterable {
     case slogan = "SLOGAN", password = "PASSWORD", words = "WORDS", checkWords = "CHECK_WORDS", restore = "RESTORE"
     case receive = "RECEIVE", fee = "FEE", final = "FINAL", firstPayment = "FIRST_PAYMENT", tooMuch = "TOO_MUCH", sent = "SENT"
     case speedUp = "SPEEDUP", spedUp = "SPED_UP", refill = "REFILL", refilled = "REFILLED", contacts = "CONTACTS", ready = "READY"
-    case vault = "VAULT", runReady = "RUN_READY", runEmpty = "RUN_EMPTY", runComing = "RUN_COMING", runLeaving = "RUN_LEAVING", runClock = "RUN_CLOCK", runRebuild = "RUN_REBUILD", runOffline = "RUN_OFFLINE", runMissing = "RUN_MISSING"
+    case vault = "VAULT", runReady = "RUN_READY", runEmpty = "RUN_EMPTY", runComing = "RUN_COMING", runLeaving = "RUN_LEAVING", runClock = "RUN_CLOCK", runOffline = "RUN_OFFLINE", runMissing = "RUN_MISSING"
     case load = "LOAD", loadAuto = "LOAD_AUTO", unload = "UNLOAD", unloadPart = "UNLOAD_PART", unloadAlone = "UNLOAD_ALONE", room = "ROOM", noRoom = "NO_ROOM"
     case instantOpen = "INSTANT_OPEN", instantLocked = "INSTANT_LOCKED"
     case instantSearching = "INSTANT_SEARCHING", byBlock = "BY_BLOCK", askBill = "ASK_BILL", byBlockFee = "BY_BLOCK_FEE", busy = "BUSY", collect = "COLLECT", hidden = "HIDDEN", notInstant = "NOT_INSTANT", updating = "UPDATING", paid = "PAID", bill = "BILL"
@@ -254,9 +254,10 @@ struct Run: Equatable {
     var isAuto = false
     /// So viel lässt sich noch aufladen.
     var most: UInt64 = 0
-    /// Fertige Sätze: unter Marble Run und zum Weg.
+    /// Groß zu zeigen: Tresor und Marble Run, wenn alles angekommen ist.
+    var goal: [UInt64] = [0, 0]
+    /// Fertiger Satz unter Marble Run.
     var says = ""
-    var road = ""
     var note: Note?
     /// Was hinter der Uhr steht. Leer: Alles ist frei.
     var clock: [String] = []
@@ -445,8 +446,6 @@ struct Snapshot: Equatable {
     var total: UInt64 { run.together + maturing }
     /// Alles, was sich gerade ausgeben lässt, sofort oder über die Kette.
     var spendable: UInt64 { available + instant.balance }
-    /// Gehört dem Nutzer, lässt sich aber gerade nicht ausgeben.
-    var tied: UInt64 { run.together > spendable ? run.together - spendable : 0 }
 
     init() {}
 
@@ -483,7 +482,7 @@ struct Snapshot: Equatable {
                 let part = 1 - Double(int(5)) / Double(max(1, int(6)))
                 run = Run(vault: units(1), inside: units(2), moving: units(3), isDown: word(4) == "down", part: min(1, max(0, part)), isAuto: int(7) == 1, most: units(9))
             case "says": run.says = words.dropFirst().joined(separator: " ")
-            case "road": run.road = words.dropFirst().joined(separator: " ")
+            case "goal": run.goal = [units(1), units(2)]
             case "clock": run.clock.append(words.dropFirst().joined(separator: " "))
             case "note": run.note = Run.Note(name: word(1), units: units(2), text: words.dropFirst(3).joined(separator: " "))
             case "tor": hidden = ["on", "failed"].contains(word(1))
