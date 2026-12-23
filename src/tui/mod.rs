@@ -198,6 +198,8 @@ struct Run {
     note: Option<(String, String)>,
     /// Was hinter der Uhr steht. Leer: Alles ist frei.
     clock: Vec<String>,
+    /// Was danach vorgemerkt ist.
+    next: Option<String>,
 }
 
 impl Run {
@@ -337,6 +339,7 @@ impl View {
                 }
                 "says" => v.run.says = parts[1..].join(" "),
                 "goal" => v.run.goal = [n(1), n(2)],
+                "next" => v.run.next = Some(parts.get(3..).unwrap_or_default().join(" ")),
                 "clock" => v.run.clock.push(parts[1..].join(" ")),
                 "note" => v.run.note = Some((s(1), parts.get(3..).unwrap_or_default().join(" "))),
                 "hint" => v.hints.extend(Hint::parse(line.split_once(' ').unwrap_or_default().1)),
@@ -744,10 +747,11 @@ impl App {
             KeyCode::Esc => self.tab = Tab::Overview,
             KeyCode::Char('u') if self.can_update() => self.update(),
             KeyCode::Char('d') if self.view.hints.iter().any(|h| h.name == "tor") => self.switch("tor-open"),
-            KeyCode::Char(c @ ('i' | 'o' | 'p' | 'v' | 't' | 'w')) if draw::moves(self).iter().any(|(key, _)| key.starts_with(c)) => match c {
+            KeyCode::Char(c @ ('i' | 'o' | 'p' | 'v' | 't' | 'w' | 'z')) if draw::moves(self).iter().any(|(key, _)| key.starts_with(c)) => match c {
                 'i' => self.prompt = Some((Prompt::Instant("unlock".into()), Field::secret())),
                 'v' if self.view.run.note.as_ref().is_some_and(|(name, _)| name == "offer") => self.switch("instant-later"),
                 'v' => self.switch("instant-noted"),
+                'z' => self.switch("instant-undo"),
                 't' => self.ask_order(),
                 'w' => self.switch(&format!("order-drop {}", self.view.orders[0][0])),
                 _ => self.prompt = Some((Prompt::Move { down: c == 'p' }, Field::default())),
@@ -824,7 +828,7 @@ impl App {
             Prompt::Move { down } => {
                 let run = &self.view.run;
                 let units = words::typed_amount(&field.text);
-                let all = down && (field.text.trim().is_empty() || units.as_ref().is_ok_and(|u| *u >= run.inside));
+                let all = down && (field.text.trim().is_empty() || units.as_ref().is_ok_and(|u| *u >= run.goal[1]));
                 let line = match units {
                     _ if all => Ok("instant-unload all".into()),
                     Ok(units) if down => Ok(format!("instant-unload {}", plain(units))),

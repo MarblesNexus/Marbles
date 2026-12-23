@@ -114,6 +114,7 @@ impl eframe::App for Preview {
             text += &format!("\ngoal {vault} {}", inside + moving);
             if moving > 0 {
                 text += &words::run_clock(vault, inside, [4, 4]).iter().map(|line| format!("\nclock {line}")).collect::<String>();
+                text += &format!("\nnext 500000000 up {}", words::run_next(5_00000000, false));
             }
             if let Some((units, about)) = words::run_note("manual", inside).filter(|_| name == "run-note") {
                 text += &format!("\nnote manual {units} {about}");

@@ -269,6 +269,13 @@ final class Store {
         await refresh()
     }
 
+    /// Den vorgemerkten Auftrag zurücknehmen.
+    func undo() async {
+        view.run.next = nil
+        await attempt("instant-undo")
+        await refresh()
+    }
+
     /// Von selbst nachladen oder nicht, ohne jetzt etwas aufzuladen.
     func reload(_ on: Bool) async {
         if await attempt("instant-auto \(on ? "on" : "off")") != nil { shift = nil }

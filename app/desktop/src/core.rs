@@ -294,6 +294,8 @@ pub struct Run {
     pub note: Option<(String, u64, String)>,
     /// Was hinter der Uhr steht. Leer: Alles ist schon frei.
     pub clock: Vec<String>,
+    /// Was danach vorgemerkt ist.
+    pub next: Option<String>,
 }
 
 /// Eine Zahlung, bei der der Nutzer etwas entscheiden kann.
@@ -376,6 +378,7 @@ impl Snapshot {
                 }
                 ("says", _) => s.run.says = w[1..].join(" "),
                 ("goal", _) => s.run.goal = [int(1), int(2)],
+                ("next", _) => s.run.next = Some(w.get(3..).unwrap_or_default().join(" ")),
                 ("clock", _) => s.run.clock.push(w[1..].join(" ")),
                 ("note", _) => s.run.note = Some((word(1).into(), int(2), w.get(3..).unwrap_or_default().join(" "))),
                 ("tor", _) => s.hidden = Some(["on", "failed"].contains(&word(1))),

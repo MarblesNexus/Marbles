@@ -176,6 +176,12 @@ pub fn run_clock(free: u64, quick: u64, [from, to]: [u64; 2]) -> Vec<String> {
     }]
 }
 
+/// Der vorgemerkte Auftrag.
+pub fn run_next(units: u64, down: bool) -> String {
+    let amount = number(rounded(units), Lang::De);
+    if down { format!("Danach werden {amount} Marbles ausgezahlt.") } else { format!("Danach werden {amount} Marbles aufgeladen.") }
+}
+
 /// Das Wechselgeld der letzten Zahlung ist noch in keinem Block.
 pub fn still_bound(free: u64) -> String {
     format!("Gerade sind nur {} Marbles im Tresor frei. Mit dem nächsten Block geht wieder mehr, das dauert etwa eine Minute", number(rounded(free), Lang::De))
@@ -197,6 +203,7 @@ pub fn run_note(name: &str, inside: u64) -> Option<(u64, String)> {
         "much" => (inside.saturating_sub(FINE), format!("In Marble Run liegen {amount} Marbles. Größere Beträge sind im Tresor besser aufgehoben: Dort genügen immer deine 24 Wörter.")),
         "away" => (inside, format!("Marble Run ist seit Tagen nicht erreichbar. Deine {amount} Marbles gehören weiter dir. Willst du sie zurück in den Tresor holen? Das dauert etwa 3 Tage, bei vollem Netz länger.")),
         "copy" => (0, "Diese Wallet stammt aus einer älteren Kopie oder aus den 24 Wörtern. Zahlungen seitdem fehlen im Verlauf.".into()),
+        "dropped" => (0, "Der vorgemerkte Auftrag ist entfallen, er passte nicht mehr zu deinem Guthaben. Dein Geld liegt, wo es vorher lag.".into()),
         "failed" => (0, "Das ging gerade nicht, Marble Run antwortet nicht. Dein Geld liegt, wo es vorher lag. Versuch es später noch einmal.".into()),
         _ => return None,
     })
@@ -470,7 +477,7 @@ texts! {
     RUN_READY = "Bezahlen und empfangen in Sekunden.";
     RUN_EMPTY = "Lade auf, dann bezahlst du in Sekunden.";
     RUN_COMING = "Gleich kannst du damit bezahlen.";
-    RUN_LEAVING = "Wird ausgezahlt.";
+    RUN_LEAVING = "Wird ausgezahlt. Danach kannst du wieder aufladen.";
     RUN_CLOCK = "Was jetzt schon frei ist";
     RUN_OFFLINE = "Gerade nicht erreichbar. Bezahlt wird solange aus dem Tresor.";
     RUN_MISSING = "Gerade nicht erreichbar. Lag hier früher Guthaben von dir, holt Marbles es zurück, sobald es geht.";

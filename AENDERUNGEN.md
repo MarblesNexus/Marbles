@@ -2,6 +2,15 @@
 
 Alle Versionen laufen im Testnetz. Coins haben keinen Wert.
 
+## 0.8.3
+
+- **Aufladen und Auszahlen geht jetzt, auch wenn noch etwas unterwegs ist.** Der nächste Auftrag wird vorgemerkt und beginnt von selbst,
+  sobald der erste fertig ist, auch nach einem Neustart. Tresor und Marble Run zeigen gleich den Stand nach beiden. Bis er beginnt, lässt er
+  sich zurücknehmen
+- Vorgemerkt wird höchstens ein Auftrag. Reicht das Geld dafür später nicht mehr, entfällt er, und die App sagt es
+- **Alles auszahlen geht jederzeit sofort**, auch mitten im Aufladen. Ein vorgemerkter Auftrag entfällt damit
+- Nur für Wallets. Nodes und Vermittler mit 0.8.0 oder neuer müssen nichts tun
+
 ## 0.8.2
 
 - **Nach „Aufladen“ oder „Auszahlen“ zeigen Tresor und Marble Run sofort den Endstand.** Was im Hintergrund noch läuft, steht nur

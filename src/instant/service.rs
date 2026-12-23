@@ -68,6 +68,8 @@ pub enum Ask {
     Auto(bool),
     /// Der Hinweis ist gelesen.
     Noted,
+    /// Zurücknehmen, was nur vorgemerkt ist.
+    Undo,
     /// Schließen, was gerade geht: Jemand braucht sein ganzes Guthaben.
     Collect,
     /// Alles auf die Kette zurück.
@@ -163,6 +165,7 @@ impl Run<'_> {
             Ask::Order(amount, down) => self.order(amount, down)?,
             Ask::Auto(on) => self.set_auto(on).map(|()| Ok(String::new()))?,
             Ask::Noted => self.noted().map(|()| Ok(String::new()))?,
+            Ask::Undo => self.undo()?,
             Ask::TurnOff => self.turn_off()?,
             Ask::Find(codes) => self.find(&codes).map(|new| if new { "new" } else { "" }.into()),
             Ask::Reach(to, amount) => self.reach(&to, amount),
@@ -186,7 +189,7 @@ impl Run<'_> {
     }
 
     /// Je Zeile ein Wort und seine Werte. Beträge in kleinsten Einheiten.
-    fn overview(&self) -> String {
+    pub(super) fn overview(&self) -> String {
         let live = || self.entries.iter().filter(|e| !e.closed && !e.gone);
         let mine = |fits: &dyn Fn(&Entry) -> bool| live().filter(|e| fits(e)).map(Entry::own).sum::<u64>();
         let opening = |e: &Entry| e.channel.as_ref().is_some_and(|c| c.is_started() && !c.is_closing()) && !e.funded && !e.spent && !e.leaving;
@@ -355,6 +358,10 @@ impl Service {
 
     pub fn noted(&self) -> Reply {
         self.quick(Ask::Noted)
+    }
+
+    pub fn undo(&self) -> Reply {
+        self.quick(Ask::Undo)
     }
 
     /// Liefert, ob die Suche jetzt erst beginnt.

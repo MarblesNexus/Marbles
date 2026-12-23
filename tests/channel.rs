@@ -564,6 +564,38 @@ fn every_interruption_heals() {
     }
 }
 
+/// Der Empfänger löst ein, der Vermittler hat den Code schon und gibt ihn weiter, aber seine Antwort kommt nie an. Dann weiß
+/// der Zahlende früher Bescheid, als es beim Empfänger verbucht ist. Dem fehlt trotzdem nichts, mit dem Vermittler und ohne ihn.
+#[test]
+fn a_lost_answer_to_a_code_costs_nothing() {
+    let names = ["host", "b"];
+    for returns in [true, false] {
+        let mut w = World::new();
+        let mut pair = w.open(names, 10 * COIN);
+        let (code, hash) = secret(7);
+        let expiry = w.chain.height() + hop(DELAY);
+        change(&mut pair, 0, Change::Lock { amount: 2 * COIN, hash, expiry }).unwrap();
+        pair[1].remember(code);
+        if !pair[1].is_my_turn() {
+            deliver(&mut pair, 0, Message::AskTurn);
+        }
+        let redeem = pair[1].propose(Change::Redeem(code)).unwrap();
+        assert!(pair[0].handle(wire(redeem)).unwrap().is_some());
+        let mut pair = pair.each_ref().map(|c| restart(c, names));
+        assert_eq!((pair[0].secret(&hash), pair[0].state().balance[1]), (Some(code), 2 * COIN));
+        assert_eq!((pair[1].secret(&hash), pair[1].balance()), (Some(code), 0), "noch nicht verbucht");
+        if returns {
+            reconnect(&mut pair);
+            assert_eq!(pair[1].balance(), 2 * COIN);
+            w.mine(vec![close(&mut pair)]).unwrap();
+        } else {
+            w.mine(vec![pair[1].close_alone(None).unwrap()]).unwrap();
+            w.settle(&[(&pair[1], "b")]);
+        }
+        assert!(close_to(w.has("b"), 2 * COIN), "{returns}: {}", w.has("b"));
+    }
+}
+
 /// Wer mit einer alten Datei wiederkommt, bekommt den neuesten Stand zurück. Einen
 /// erfundenen nimmt er nicht an.
 #[test]

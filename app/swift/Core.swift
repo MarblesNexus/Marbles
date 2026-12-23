@@ -261,6 +261,8 @@ struct Run: Equatable {
     var note: Note?
     /// Was hinter der Uhr steht. Leer: Alles ist frei.
     var clock: [String] = []
+    /// Was danach vorgemerkt ist.
+    var next: String?
     struct Note: Equatable {
         let name: String
         /// So viel ließe sich deshalb in den Tresor holen.
@@ -483,6 +485,7 @@ struct Snapshot: Equatable {
                 run = Run(vault: units(1), inside: units(2), moving: units(3), isDown: word(4) == "down", part: min(1, max(0, part)), isAuto: int(7) == 1, most: units(9))
             case "says": run.says = words.dropFirst().joined(separator: " ")
             case "goal": run.goal = [units(1), units(2)]
+            case "next": run.next = words.dropFirst(3).joined(separator: " ")
             case "clock": run.clock.append(words.dropFirst().joined(separator: " "))
             case "note": run.note = Run.Note(name: word(1), units: units(2), text: words.dropFirst(3).joined(separator: " "))
             case "tor": hidden = ["on", "failed"].contains(word(1))

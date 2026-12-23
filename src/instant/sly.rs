@@ -199,10 +199,22 @@ fn the_payer_keeps_no_secret() {
     while start.elapsed() < Duration::from_secs(3) {
         let _ = b.said.recv_timeout(Duration::from_millis(100));
     }
+    // Wie oft sich jeder seiner Kanäle geändert hat.
+    let count = || {
+        b.lines.as_ref().unwrap().send("status".into()).unwrap();
+        let text = std::iter::from_fn(|| b.said.recv_timeout(PATIENCE).ok()).find(|t| t.contains("  du ")).expect("Status");
+        text.lines().filter_map(|l| l.split("Zahlungen ").nth(1).map(String::from)).collect::<Vec<_>>()
+    };
+    let before = count();
     a.lines.as_ref().unwrap().send(format!("send {to} 0.5")).unwrap();
     let start = Instant::now();
     while !a.ask("sends", "").contains(": unterwegs") {
         assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // Beim Empfänger muss sie auch liegen, unter Last dauert das.
+    while count() == before {
+        assert!(start.elapsed() < PATIENCE, "beim Empfänger kam nichts an");
         std::thread::sleep(Duration::from_millis(50));
     }
     std::thread::sleep(Duration::from_secs(1));

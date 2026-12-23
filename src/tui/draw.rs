@@ -277,7 +277,7 @@ fn sides(app: &App) -> Vec<Line<'static>> {
     if !run.clock.is_empty() {
         line.push("  ◷".fg(DIM));
     }
-    [&run.says].into_iter().chain(&run.clock).map(|text| Line::from(text.clone().fg(DIM))).fold(vec![Line::from(line)], |mut all, line| {
+    [&run.says].into_iter().chain(&run.clock).chain(&run.next).map(|text| Line::from(text.clone().fg(DIM))).fold(vec![Line::from(line)], |mut all, line| {
         all.push(line);
         all
     })
@@ -301,11 +301,14 @@ pub(super) fn moves(app: &App) -> Vec<(&'static str, &'static str)> {
         keys.push(("i", tr("entsperren")));
         return keys;
     }
-    if v.run.moving == 0 && v.run.most >= COIN {
+    if v.run.next.is_none() && v.run.most >= COIN {
         keys.push(("o", tr("aufladen")));
     }
-    if v.run.moving == 0 && v.run.inside > 0 {
+    if v.run.next.is_none() && v.run.goal[1] > 0 {
         keys.push(("p", tr("auszahlen")));
+    }
+    if v.run.next.is_some() {
+        keys.push(("z", tr("zurücknehmen")));
     }
     if let Some((name, _)) = &v.run.note {
         keys.push(("v", if name == "offer" { tr("nicht jetzt") } else { tr("verstanden") }));

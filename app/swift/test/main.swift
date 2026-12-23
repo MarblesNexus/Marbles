@@ -50,14 +50,14 @@ func check(_ ok: Bool, _ what: String) {
     check(slow?.line == "send a 0.00000050" && slow?.asks(free: 100) == true && slow?.isFaster == true, "über die Kette immer mit Passwort")
     let moved = Snapshot("balance 90 0 0\ninstant ready 9 0 0 0 0\nrun 90 9 0 up 0 0 0 - 0\nmove self 5 50 10 1 b\nentry in 3 30 100 0 a good x")
     check(moved.entries.count == 1 && moved.entries[0].depth(5) == "3 Bestätigungen, Block 3" && moved.history.map(\.total) == [0, 100, 99], "Umbuchungen kennt nur die Kurve")
-    let quick = Snapshot("balance 5 0 0\ninstant ready 7 1 2 9 100\nrun 5 7 3 up 6 10 1 much 0\nsays Bezahlen und empfangen in Sekunden.\ngoal 6 9\nclock Eins.\nclock Zwei.\nnote much 4 Zu viel hier\nentry in 3 1000 4 0 quick-1000-0 good gehört dir ✓✓")
+    let quick = Snapshot("balance 5 0 0\ninstant ready 7 1 2 9 100\nrun 5 7 3 up 6 10 1 much 0\nsays Bezahlen und empfangen in Sekunden.\ngoal 6 9\nnext 5 up Danach mehr.\nclock Eins.\nclock Zwei.\nnote much 4 Zu viel hier\nentry in 3 1000 4 0 quick-1000-0 good gehört dir ✓✓")
     check(quick.instant == Instant(state: .ready, balance: 7, room: 9, free: 100) && quick.spendable == 12 && quick.total == 15, "ein Guthaben aus beidem")
     check(quick.entries.first?.state.text == "gehört dir ✓✓", "Sofortzahlung steht im Verlauf")
     let state = Snapshot("entry in 3 1000 4 0 a info fast fertig ✓ · Zwei Haken in etwa 7 Min.").entries.first?.state.parts
     check(state?.words == "fast fertig" && state?.checks == "✓" && state?.more == "Zwei Haken in etwa 7 Min.", "Haken und Wartezeit getrennt")
     let run = quick.run
     check(run.together == 15 && !run.isDown && abs(run.part - 0.4) < 0.001 && run.isAuto && run.most == 0, "Tresor und Marble Run")
-    check(run.goal == [6, 9] && run.clock == ["Eins.", "Zwei."], "groß steht der Endstand")
+    check(run.goal == [6, 9] && run.clock == ["Eins.", "Zwei."] && run.next == "Danach mehr.", "groß steht der Endstand")
     check(run.says.hasSuffix("Sekunden.") && run.note == Run.Note(name: "much", units: 4, text: "Zu viel hier"), "Sätze zu Marble Run")
     check(Way("40000") == .instant(40000) && Way("chain") == .block && Way("collect") == .collect && Way("chain:6000") == .fee(6000, busy: false) && Way("busy:9") == .fee(9, busy: true), "Weg")
     let code = "marbles-pay-00"

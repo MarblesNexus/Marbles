@@ -809,6 +809,15 @@ impl Window {
                 ui.label(line);
             }
         }
+        if let Some(next) = &run.next {
+            ui.horizontal(|ui| {
+                ui.weak(next);
+                if ui.link(tr("Zurücknehmen")).clicked() {
+                    self.view.run.next = None;
+                    self.command("instant-undo".into(), "");
+                }
+            });
+        }
         ui.horizontal(|ui| {
             if locked {
                 if self.look.button(ui, tr("Entsperren"), true).clicked() {
@@ -816,12 +825,13 @@ impl Window {
                 }
                 return;
             }
-            let idle = run.moving == 0;
+            // Läuft noch etwas, kommt der nächste Auftrag danach.
+            let idle = run.next.is_none();
             if self.look.button(ui, tr("Aufladen"), idle && run.most >= COIN).clicked() {
                 self.shift = Some(Move::new(false, run.most.min(10 * COIN), run.auto));
             }
-            if ui.add_enabled(idle && run.inside > 0, Button::new(tr("Auszahlen"))).clicked() {
-                self.shift = Some(Move::new(true, run.inside, false));
+            if ui.add_enabled(idle && run.goal[1] > 0, Button::new(tr("Auszahlen"))).clicked() {
+                self.shift = Some(Move::new(true, run.goal[1], false));
             }
         });
         self.shift_panel(ui, &run);
@@ -866,9 +876,9 @@ impl Window {
 
     fn shift_panel(&mut self, ui: &mut Ui, run: &Run) {
         let Some(mut m) = self.shift.take() else { return };
-        let most = if m.down { run.inside } else { run.most };
-        // Ein Auftrag läuft, oder es gibt nichts mehr zu verschieben.
-        if run.moving > 0 || most == 0 {
+        let most = if m.down { run.goal[1] } else { run.most };
+        // Einer ist schon vorgemerkt, oder es gibt nichts mehr zu verschieben.
+        if run.next.is_some() || most == 0 {
             return;
         }
         ui.separator();

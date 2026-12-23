@@ -220,6 +220,7 @@ fn vault_and_marble_run_in_the_terminal() {
     show("instant locked 0 0 0 0 0\nrun 24230000000 0 0 up 0 0 0 - 0\nsays x", Some(KeyCode::Char('i')), &["gehen kleine Beträge", "entsperren"]);
     let moving = "instant opening 0 5 0 0 0\nrun 24230000000 0 500000000 up 4 10 0 - 0\ngoal 24230000000 500000000\nclock Der Rest folgt in etwa 4 Minuten.\nsays Gleich kannst du damit bezahlen.\nnote failed 0 Das ging gerade nicht";
     show(moving, None, &["●", "Tresor 242,30", "Marble Run 5,00", "◷", "Der Rest folgt in etwa 4 Minuten", "Das ging gerade nicht", "verstanden"]);
+    show(&format!("{moving}\nnext 200000000 up Danach werden 2,00 Marbles aufgeladen."), None, &["Danach werden 2,00 Marbles aufgeladen.", "zurücknehmen"]);
     // Aus der Menge wird ein Befehl, der nach dem Passwort fragt.
     let mut ask = |key: char, amount: &str| {
         a.app.view = View::parse(&format!("{base}{full}"));

@@ -25,6 +25,7 @@ Dann steht in ihrer Spalte `nein: ruht`. Mit `MARBLES_IPHONE=1` baut und prüft 
 | Von selbst nachladen, nur auf Wunsch | `LOAD_AUTO` | ja (`Phrase.loadAuto`) | nein: ruht | ja | nein: im Terminal lädt man von Hand |
 | Murmel zeigt, wie weit das Geld unterwegs ist | `run.part` | ja | nein: ruht | ja | ja (`run.done`) |
 | Endstand vom Klick an, eine Uhr sagt, was schon frei ist | `run.clock` | ja | nein: ruht | ja | ja |
+| Nächsten Auftrag vormerken und zurücknehmen | `instant-undo` | ja | nein: ruht (`RunNext`) | ja | ja |
 | Hinweise zu Marble Run lesen und wegklicken | `instant-noted` | ja | nein: ruht (`RunNote`) | ja | ja |
 | Vor dem Senden sagen, wie lange es dauert | `BY_BLOCK` | ja (`way.text`) | ja (`way.text`) | ja (`way.text`) | ja |
 | Sagen, dass es mit einer Rechnung sofort ginge | `ASK_BILL` | ja (`to.about`) | nein: ruht | ja | ja |

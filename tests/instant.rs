@@ -1538,7 +1538,9 @@ fn money_moves_only_when_told() {
     // Aufladen, und noch einmal dazu. Während des zweiten Mals geht das Bezahlen weiter.
     let near = |[vault, inside, moving]: [u64; 3], want: [u64; 3]| vault.abs_diff(want[0]) < 200_000 && inside.abs_diff(want[1]) < 100_000 && moving == want[2];
     line(&load(3 * M)).unwrap();
-    assert!(line(&load(M)).unwrap_err().contains("noch etwas unterwegs"));
+    // Ein zweiter Auftrag wartet, und bis er beginnt, lässt er sich zurücknehmen.
+    line(&load(M)).unwrap();
+    line("instant-undo").unwrap();
     let calm = |desk: &Desk| shown(desk)[2] == 0;
     mine_until(&homes, "die erste Ladung", || calm(&desk) || { assert!(near(shown(&desk), [all - 3 * M, 0, 3 * M]), "{:?}", run_line(&desk)); false });
     assert!(near(shown(&desk), [all - 3 * M, 3 * M, 0]), "{:?}", run_line(&desk));
@@ -3147,7 +3149,19 @@ fn whatever_happens_nothing_is_paid_twice() {
     let units = |l: &str| l.split(' ').nth(1).unwrap().replace('.', "").parse::<u64>().unwrap();
     let arrived: u64 = list.lines().filter(|l| l.contains("angekommen")).map(units).sum();
     assert!(!list.contains("ungeklärt"), "{list}");
-    assert_eq!(homes[2].has() + total(&sides[2], 1), had + arrived, "{list}");
+    // Der Zahlende weiß es manchmal einen Augenblick früher, als es beim Empfänger verbucht ist. Zu viel darf es nie sein.
+    let start = Instant::now();
+    loop {
+        let has = homes[2].has() + total(&sides[2], 1);
+        if has == had + arrived {
+            break;
+        }
+        sides[2].type_in("status");
+        let status = sides[2].wait("  du ");
+        println!("noch nicht verbucht nach {:?}: {has} statt {}\n{status}", start.elapsed(), had + arrived);
+        assert!(has < had + arrived && start.elapsed() < PATIENCE, "{list}");
+        std::thread::sleep(Duration::from_millis(200));
+    }
     sides.into_iter().for_each(Side::quit);
 }
 

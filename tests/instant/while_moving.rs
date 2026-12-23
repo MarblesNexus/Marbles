@@ -129,3 +129,181 @@ fn change_stays_in_sight() {
     assert!(line(&format!("check-pay {to} {}.{:08}", most / M, most % M)).is_ok());
     side.quit();
 }
+
+fn next_line(desk: &Desk) -> Option<String> {
+    desk.line("view").unwrap().unwrap().lines().find_map(|l| l.strip_prefix("next ").map(Into::into))
+}
+
+fn goal(desk: &Desk) -> [u64; 2] {
+    numbers(desk, "goal ").try_into().unwrap()
+}
+
+fn near(a: u64, b: u64) -> bool {
+    a.abs_diff(b) < M / 100
+}
+
+/// Wer während einer Auszahlung wieder auflädt, muss auf nichts warten: Die Anzeige springt gleich auf den Stand nach beidem,
+/// der zweite Auftrag beginnt von selbst, auch nach einem Neustart, und nichts läuft doppelt.
+#[test]
+fn the_next_order_waits_its_turn() {
+    let (homes, side, code, mut desk) = customer("next", 8);
+    let password = hex::encode(PASSWORD);
+    let unlock = format!("unlock {password}");
+    desk.line(&unlock).unwrap().unwrap();
+    mine(&homes, 4);
+    desk.line(&load(20 * M)).unwrap().unwrap();
+    mine_until(&homes, "die erste Ladung", || shown(&desk)[2] == 0);
+    let [vault, _] = goal(&desk);
+    desk.line(&format!("instant-unload 10 {password}")).unwrap().unwrap();
+    assert!(desk.line(&load(16 * M)).unwrap().unwrap_err().contains("vorerst nicht"), "gerechnet wird mit dem Ende des ersten");
+    assert!(numbers(&desk, "run ").last().is_some_and(|most| *most <= 15 * M));
+    desk.line(&load(5 * M)).unwrap().unwrap();
+    assert!(desk.line(&load(M)).unwrap().unwrap_err().contains("schon etwas vorgemerkt"));
+    let steady = |desk: &Desk| {
+        let [a, b] = goal(desk);
+        assert!(near(a, vault + 5 * M) && near(b, 15 * M), "{a} {b}: {:?}", run_line(desk));
+        assert_eq!(a + b, shown(desk).iter().sum::<u64>());
+    };
+    steady(&desk);
+    assert!(next_line(&desk).unwrap().contains("5,00 Marbles aufgeladen"));
+    mine(&homes, 3);
+    for step in 0..2 {
+        drop(desk);
+        desk = desk_of(&homes[1], &code);
+        desk.line(&unlock).unwrap().unwrap();
+        steady(&desk);
+        if step == 0 {
+            assert!(next_line(&desk).is_some(), "ein Neustart vergisst ihn nicht");
+            mine_until(&homes, "den Beginn des zweiten", || { steady(&desk); next_line(&desk).is_none() });
+            assert!(desk.line("instant-undo").unwrap().is_err(), "läuft schon");
+        }
+    }
+    mine_until(&homes, "das Ende des zweiten", || { steady(&desk); shown(&desk)[2] == 0 });
+    mine(&homes, 3);
+    steady(&desk);
+    assert_eq!((shown(&desk)[2], next_line(&desk)), (0, None), "danach ist Ruhe");
+    drop(desk);
+    side.quit();
+}
+
+/// Zurückgenommen geschieht nichts. Und wer das Geld inzwischen ausgab, dem lädt niemand etwas anderes auf, er erfährt es.
+#[test]
+fn a_queued_order_can_be_undone_and_never_surprises() {
+    let (homes, side, _, desk) = customer("undo", 4);
+    let password = hex::encode(PASSWORD);
+    let line = |l: &str| desk.line(l).unwrap();
+    line(&format!("unlock {password}")).unwrap();
+    mine(&homes, 4);
+    line(&load(3 * M)).unwrap();
+    let before = goal(&desk);
+    line(&load(2 * M)).unwrap();
+    assert!(goal(&desk)[1] == 5 * M);
+    line("instant-undo").unwrap();
+    assert_eq!((goal(&desk), next_line(&desk)), (before, None));
+    assert!(line("instant-undo").is_err());
+    assert!(line(&load(21 * M)).unwrap_err().contains("nicht verfügbar") || before[0] > 21 * M);
+    line(&load(2 * M)).unwrap();
+    mine_until(&homes, "den neuen Kanal", || numbers(&desk, "instant")[1] == 3 * M && numbers(&desk, "balance")[2] == 0);
+    let most = numbers(&desk, "balance")[0] - M;
+    line(&format!("send {} {}.{:08} {password}", homes[0].ask("address"), most / M, most % M)).unwrap();
+    let note = || line("view").unwrap().lines().any(|l| l.starts_with("note dropped "));
+    mine_until(&homes, "die Absage", note);
+    assert!(next_line(&desk).is_none() && shown(&desk)[1..] == [3 * M, 0], "{:?}", run_line(&desk));
+    line("instant-noted").unwrap();
+    assert!(!note());
+    side.quit();
+}
+
+/// Alles auszahlen geht jederzeit, auch mitten im Aufladen, und nimmt mit, was vorgemerkt war.
+#[test]
+fn paying_out_everything_needs_no_turn() {
+    let (homes, side, _, desk) = customer("allout", 4);
+    let password = hex::encode(PASSWORD);
+    let line = |l: &str| desk.line(l).unwrap();
+    line(&format!("unlock {password}")).unwrap();
+    mine(&homes, 4);
+    let all = goal(&desk)[0];
+    for blocks in [0, 2, 13] {
+        line(&load(3 * M)).unwrap();
+        mine_until(&homes, "die erste Ladung", || shown(&desk)[2] == 0);
+        line(&load(4 * M)).unwrap();
+        line(&load(2 * M)).unwrap();
+        mine(&homes, blocks);
+        line(&format!("instant-unload all {password}")).unwrap();
+        assert_eq!((goal(&desk)[1], next_line(&desk)), (0, None), "{:?}", run_line(&desk));
+        assert!(line(&load(M)).is_err(), "erst muss alles draußen sein");
+        mine_until(&homes, "alles zurück", || quick(&desk).0 == "off");
+        mine(&homes, 1);
+        assert!(near(goal(&desk)[0], all) && shown(&desk)[1..] == [0, 0], "{all} {:?}", run_line(&desk));
+    }
+    side.quit();
+}
+
+/// Zufällig aufladen, auszahlen, vormerken, zurücknehmen, bezahlen und neu starten. Am Ende ist Ruhe, und nichts fehlt.
+#[test]
+fn whatever_happens_to_orders_the_money_stays() {
+    let (homes, side, code, mut desk) = customer("orders", 8);
+    let password = hex::encode(PASSWORD);
+    let unlock = format!("unlock {password}");
+    desk.line(&unlock).unwrap().unwrap();
+    mine(&homes, 4);
+    let all: u64 = goal(&desk).iter().sum();
+    let word = std::env::var("MARBLES_DICE").unwrap_or_else(|_| std::process::id().to_string());
+    println!("MARBLES_DICE={word}");
+    let mut dice = u32::from_le_bytes(tagged_hash("test", &[word.as_bytes()]).0[..4].try_into().unwrap());
+    let mut roll = |most: u32| {
+        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        u64::from((dice >> 16) % most)
+    };
+    let (mut paid, mut unsure, mut story) = (0, 0, vec![]);
+    for _ in 0..16 {
+        let units = (1 + roll(12)) * M;
+        let line = match roll(10) {
+            0..=3 => load(units),
+            4..=5 => format!("instant-unload {} {password}", units / M),
+            6 if roll(2) == 0 => format!("instant-unload all {password}"),
+            6 | 7 => "instant-undo".into(),
+            8 => {
+                // Eine Rechnung schreibt der Vermittler nur mit offenem Kanal, und der kann gerade schließen.
+                let ready = quick(&desk).0 == "ready" && quick(&desk).1 > M;
+                let bill = ready.then(|| std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| request(&side, "0.5"))).ok()).flatten();
+                bill.map_or_else(|| format!("send {} 0.5 {password}", homes[0].ask("address")), |bill| format!("pay {bill} {password}"))
+            }
+            _ => {
+                drop(desk);
+                desk = desk_of(&homes[1], &code);
+                unlock.clone()
+            }
+        };
+        let before = goal(&desk);
+        let answer = desk.line(&line).unwrap();
+        let what = line.split(' ').take(if line.starts_with("instant-") { 2 } else { 1 }).collect::<Vec<_>>().join(" ");
+        match (&answer, what.as_str()) {
+            (Ok(done), "pay") if ["paid", "sent", "waits"].contains(&done.as_str()) => paid += M / 2,
+            (Ok(_), "send") => paid += M / 2,
+            (Err(_), "pay") => unsure += M / 2,
+            // Abgelehnt heißt: Es ist nichts geschehen.
+            (Err(why), _) => assert!(goal(&desk).iter().sum::<u64>().abs_diff(before.iter().sum()) < M / 100, "{what}: {why}"),
+            _ => {}
+        }
+        story.push(format!("{what} -> {answer:?} {:?}", goal(&desk)));
+        mine(&homes, roll(9) as usize);
+    }
+    let calm = || shown(&desk)[2] == 0 && next_line(&desk).is_none();
+    for _ in 0..100 {
+        if calm() {
+            break;
+        }
+        homes[0].ask("generate 2");
+        same_height(&homes);
+        std::thread::sleep(Duration::from_millis(1_100));
+    }
+    assert!(calm(), "kommt nicht zur Ruhe: {:?}\n{}", run_line(&desk), story.join("\n"));
+    mine(&homes, 3);
+    let sum: u64 = goal(&desk).iter().sum();
+    // Gebühren und Maut kosten je Schritt höchstens ein paar Tausendstel.
+    assert!(calm() && sum <= all - paid && sum + paid + unsure + M / 5 >= all, "{all} {sum} {paid} {unsure}\n{}", story.join("\n"));
+    assert!(goal(&desk)[1] <= 25 * M);
+    drop(desk);
+    side.quit();
+}

@@ -346,18 +346,25 @@ private struct Sides: View {
             }
             .fixedSize(horizontal: false, vertical: true)
             if showsClock { ForEach(run.clock, id: \.self) { Text($0).fixedSize(horizontal: false, vertical: true) } }
+            if let next = run.next {
+                HStack {
+                    Text(next).foregroundStyle(.secondary)
+                    Button(tr("Zurücknehmen")) { Task { await store.undo() } }.buttonStyle(.link)
+                }
+            }
+            // Läuft noch etwas, kommt der nächste Auftrag danach.
             HStack {
                 if isLocked {
                     Button(tr("Entsperren")) { store.asking = .unlock }.buttonStyle(MainButton())
                 } else {
                     Button(tr("Aufladen")) { store.shift = .init(isDown: false, units: min(run.most, 10 * Money.coin), isAuto: run.isAuto) }
-                        .buttonStyle(MainButton()).disabled(run.moving > 0 || run.most < Money.coin)
-                    Button(tr("Auszahlen")) { store.shift = .init(isDown: true, units: run.inside) }
-                        .controlSize(.large).disabled(run.moving > 0 || run.inside == 0)
+                        .buttonStyle(MainButton()).disabled(run.next != nil || run.most < Money.coin)
+                    Button(tr("Auszahlen")) { store.shift = .init(isDown: true, units: run.goal[1]) }
+                        .controlSize(.large).disabled(run.next != nil || run.goal[1] == 0)
                 }
             }
             .fixedSize()
-            if let shift = Binding($store.shift), run.moving == 0 { ShiftPanel(store: store, shift: shift) }
+            if let shift = Binding($store.shift), run.next == nil { ShiftPanel(store: store, shift: shift) }
         }
     }
 
@@ -420,7 +427,7 @@ private struct ShiftPanel: View {
 
     var body: some View {
         let run = store.view.run
-        let most = shift.isDown ? run.inside : run.most
+        let most = shift.isDown ? run.goal[1] : run.most
         let fits = units.map { $0 > 0 && $0 <= most && (shift.isDown || $0 >= Money.coin) } ?? false
         let about = about(units, most, fits)
         VStack(alignment: .leading, spacing: 10) {

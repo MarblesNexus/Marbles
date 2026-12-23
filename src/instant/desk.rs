@@ -122,9 +122,10 @@ fn goal(view: &str, first: &str, run: &str, after: Option<&str>) -> Vec<String> 
 }
 
 /// Was im Tresor und in Marble Run liegt: `run TRESOR DRIN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS HÖCHSTENS`.
-/// Das meiste sagt `pocket::show`. So viel lässt sich noch aufladen, steht am Ende. Tresor, drin und unterwegs ergeben
+/// Das meiste sagt `pocket::show`. So viel lässt sich noch aufladen, steht am Ende. Läuft ein Auftrag, zählt, was nach ihm da
+/// ist, `after`: Dann wird der nächste vorgemerkt. Tresor, drin und unterwegs ergeben
 /// zusammen alles, was dem Nutzer gehört, auch was noch auf einen Block wartet. Nur Gemintes, das noch reift, fehlt.
-fn sides(view: &str, first: &str, run: &str) -> String {
+fn sides(view: &str, first: &str, run: &str, after: Option<u64>) -> String {
     let number = |text: &str| text.parse::<u64>().unwrap_or(0);
     let [free, bound] = purse_of(view);
     let words: Vec<_> = run.split(' ').collect();
@@ -132,7 +133,11 @@ fn sides(view: &str, first: &str, run: &str) -> String {
     // Beim Tauschen gibt es alte und neue Kanäle nebeneinander. Was davon nicht bestellt war, zeigen wir im Tresor.
     // Frisch Gemintes zählt noch nicht.
     let all = free + bound + first.split(' ').skip(2).take(3).map(number).sum::<u64>();
-    let most = if moving > 0 { 0 } else { LIMIT.saturating_sub(inside).min(free.saturating_sub(SPARE)) };
+    let most = match after {
+        _ if moving == 0 => LIMIT.saturating_sub(inside).min(free.saturating_sub(SPARE)),
+        Some(after) => LIMIT.saturating_sub(after).min(all.saturating_sub(after + SPARE)),
+        None => 0,
+    };
     format!("run {} {run} {most}", all.saturating_sub(inside + moving))
 }
 
@@ -206,13 +211,19 @@ fn merge(view: &str, overview: &str, own: &[String]) -> String {
         lines.retain(|l| !l.starts_with("hint info announced "));
     }
     lines.push(first.into());
-    lines.push(sides(view, first, more.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or(NOTHING)));
+    let next = more.lines().find_map(|l| l.strip_prefix("next ")?.split_once(' '));
+    let after = more.lines().find_map(|l| l.strip_prefix("after "));
+    // Höchstens einer wartet, und wer alles auszahlt, fängt danach neu an.
+    let may_queue = next.is_none() && value(first, "instant") != "closing";
+    let end = after.filter(|_| may_queue).and_then(|a| a.split(' ').next()?.parse().ok());
+    lines.push(sides(view, first, more.lines().find_map(|l| l.strip_prefix("run ")).unwrap_or(NOTHING), end));
     let (run, state) = (lines[lines.len() - 1].clone(), value(first, "instant"));
     lines.extend(speak(&run, &state));
     if state != "none" {
         // Dasselbe steht hinter der Uhr.
         lines.retain(|l| !l.starts_with("hint info pending "));
-        lines.extend(goal(view, first, &run, more.lines().find_map(|l| l.strip_prefix("after "))));
+        lines.extend(goal(view, first, &run, after));
+        lines.extend(next.map(|(units, way)| format!("next {units} {way} {}", words::run_next(units.parse().unwrap_or(0), way == "down"))));
     }
     lines.join("\n")
 }
@@ -290,6 +301,8 @@ impl Desk {
             ["instant-unload", amount, hex] => password(hex).and_then(|p| self.unload(amount, &p)),
             // Von selbst nachladen, mit dem Betrag vom letzten Mal, ohne jetzt etwas aufzuladen.
             ["instant-auto", on @ ("on" | "off")] => self.running().ok_or(LOCKED.into()).and_then(|s| s.auto(on == "on")),
+            // Den vorgemerkten Auftrag zurücknehmen.
+            ["instant-undo"] => self.running().ok_or(LOCKED.into()).and_then(|s| s.undo()),
             // Der Hinweis aus `run` ist gelesen.
             ["instant-noted"] => self.running().ok_or(LOCKED.into()).and_then(|s| s.noted()),
             ["bill", amount] => self.bill(amount),
@@ -419,7 +432,7 @@ impl Desk {
         }
         let values = ["state", "balance", "opening", "closing", "receive", "free"].map(|name| value(&state, name));
         let mut text = format!("instant {}", values.join(" "));
-        for line in state.lines().filter(|l| ["run ", "after ", "payment ", "own ", "held ", "order ", "reach "].iter().any(|w| l.starts_with(w))) {
+        for line in state.lines().filter(|l| ["run ", "after ", "next ", "payment ", "own ", "held ", "order ", "reach "].iter().any(|w| l.starts_with(w))) {
             text += &format!("\n{line}");
         }
         text
@@ -516,6 +529,13 @@ impl Desk {
             // Bliebe die Datei liegen, käme nach dem nächsten Start alles wieder zurück.
             std::fs::remove_file(self.dir.join("instant").join(PAUSED)).map_err(paused)?;
             service.keep(&self.shuffled())?;
+        }
+        // Wird es nur vorgemerkt, weiß allein die Anzeige, was danach im Tresor liegt.
+        let view = self.view()?;
+        let goal = view.lines().find_map(|l| l.strip_prefix("goal ")?.split(' ').next()?.parse::<u64>().ok());
+        let is_moving = view.lines().any(|l| l.starts_with("run ") && l.split(' ').nth(3).is_some_and(|m| m != "0"));
+        if is_moving && units <= LIMIT && goal.is_some_and(|goal| units.saturating_add(SPARE) > goal) {
+            return Err(words::TOO_MUCH.into());
         }
         service.load(units)?;
         // Nur ein Merkzettel. Fehlt er, fragt die App eben noch einmal.
@@ -842,13 +862,13 @@ mod tests {
     /// Während eines Auftrags liegen alte und neue Kanäle nebeneinander. Zu sehen ist nur, was bestellt wurde.
     #[test]
     fn both_sides_add_up() {
-        let run = |free: u64, instant: &str, run: &str| sides(&format!("balance {} 0 0", free * COIN), &format!("instant ready {instant} 0 0"), run);
+        let run = |free: u64, instant: &str, run: &str| sides(&format!("balance {} 0 0", free * COIN), &format!("instant ready {instant} 0 0"), run, None);
         let c = |n: u64| (n * COIN).to_string();
         // 5 liegen drin, 10 kommen dazu: Der neue Kanal hat 15, der alte ist noch offen.
         let text = run(30, &format!("{} {} 0", c(5), c(15)), &format!("{} {} up 4 10 0 -", c(5), c(10)));
         assert_eq!(text, format!("run {} {} {} up 4 10 0 - 0", c(35), c(5), c(10)));
         // Die Einzahlung wartet auf ihren Block: Kein Marble zählt doppelt.
-        let waits = sides(&format!("balance {} 0 {}\nwait out {} 100 id info x", c(20), c(10), c(3)), &format!("instant opening 0 {} 0 0 0", c(3)), &format!("0 {} up 10 10 0 -", c(3)));
+        let waits = sides(&format!("balance {} 0 {}\nwait out {} 100 id info x", c(20), c(10), c(3)), &format!("instant opening 0 {} 0 0 0", c(3)), &format!("0 {} up 10 10 0 -", c(3)), None);
         assert!(waits.starts_with(&format!("run {} 0 {} ", 27 * COIN - 100, c(3))), "{waits}");
         // In Ruhe: bis zur Grenze, aber etwas bleibt immer im Tresor.
         assert!(run(30, &format!("{} 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5))).ends_with(&format!(" - {}", c(20))));
@@ -859,7 +879,7 @@ mod tests {
     #[test]
     fn the_goal_counts_from_the_first_click() {
         let c = |n: u64| (n * COIN).to_string();
-        let text = |view: &str, first: &str, run: &str, after: Option<&str>| goal(view, first, &sides(view, first, run), after).join("|");
+        let text = |view: &str, first: &str, run: &str, after: Option<&str>| goal(view, first, &sides(view, first, run, None), after).join("|");
         // Ruhe: keine Uhr.
         assert_eq!(text(&format!("balance {} 0 0", c(30)), &format!("instant ready {} 0 0 0 0", c(5)), &format!("{} 0 up 0 0 0 -", c(5)), None), format!("goal {} {}", c(30), c(5)));
         // Nur Wechselgeld: Der Tresor fällt nicht kurz auf null.
@@ -871,6 +891,22 @@ mod tests {
         // Beide Plätze offen: Gezeigt wird, was bleibt.
         let both = text(&format!("balance {} 0 0", c(20)), &format!("instant ready {} 0 0 0 0", c(70)), &format!("{} {} up 0 10 0 -", c(45), c(25)), Some(&format!("{} 2 9", c(25))));
         assert!(both.starts_with(&format!("goal {} {}|", c(65), c(25))), "{both}");
+    }
+
+    /// Während eines Auftrags zählt für den nächsten, was nach dem ersten da ist. Ist schon einer vorgemerkt, geht keiner mehr.
+    #[test]
+    fn the_next_order_counts_from_the_end_of_the_first() {
+        let c = |n: u64| (n * COIN).to_string();
+        // 35 lagen drin, 20 gehen hinaus. Der neue Platz mit 15 entsteht schon.
+        let show = |state: &str, more: &str| {
+            let text = merge(&format!("chain 9 900\nbalance {} 0 0", c(5)), &format!("instant {state} {} {} 0 0 0\nrun {} {} down 9 10 0 -{more}", c(35), c(15), c(15), c(20)), &[]);
+            let find = |name: &str| text.lines().find(|l| l.starts_with(name)).unwrap_or_default().to_string();
+            (find("run ").split(' ').next_back().unwrap().parse::<u64>().unwrap(), find("goal "), find("next "))
+        };
+        assert_eq!(show("ready", &format!("\nafter {} 9 30", c(15))), (10 * COIN, format!("goal {} {}", c(40), c(15)), String::new()));
+        let (most, goal, next) = show("ready", &format!("\nafter {} 21 63\nnext {} up", c(25), c(10)));
+        assert_eq!((most, goal, next), (0, format!("goal {} {}", c(30), c(25)), format!("next {} up Danach werden 10,00 Marbles aufgeladen.", c(10))));
+        assert_eq!(show("closing", "\nafter 0 1 2").0, 0);
     }
 
     #[test]

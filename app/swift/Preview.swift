@@ -70,6 +70,7 @@ enum Preview {
                     if run == "run-moving" {
                         (store.view.run.moving, store.view.run.part, store.view.run.goal[1]) = (950_000_000, 0.6, 950_000_000)
                         store.view.run.clock = [tr("Jetzt schon frei: {} Marbles im Tresor und {} in Marble Run.", "232,80", "0,00"), tr("Der Rest folgt in etwa {} Minuten.", 4)]
+                        store.view.run.next = tr("Danach werden {} Marbles aufgeladen.", "5,00")
                     }
                     if run == "run-load" { store.shift = .init(isDown: false, units: 1_000_000_000) }
                     if run == "run-unload" { store.shift = .init(isDown: true, units: 950_000_000) }

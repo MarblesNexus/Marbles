@@ -62,7 +62,13 @@ const QUIET: u64 = 10;
 const SOON: u64 = 72;
 
 const PLAN: &[u8] = b"marbles-plan-v1";
+const NEXT: &[u8] = b"marbles-next-v1";
+/// So viel darf ein vorgemerkter Betrag schrumpfen: Die Netzgebühren des ersten Auftrags standen vorher nicht fest.
+const SLACK: u64 = COIN / 10;
+/// So viele Blöcke braucht ein neuer Auftrag, der einen alten Kanal ersetzt, frühestens und spätestens.
+const TURN: [u64; 2] = [FREE_REORG + 2, 3 * FREE_REORG + 3];
 pub const BUSY: &str = "Es ist noch etwas unterwegs. Warte, bis es angekommen ist";
+const TAKEN: &str = "Es ist schon etwas vorgemerkt. Nimm es zuerst zurück, oder warte, bis es an der Reihe ist";
 
 /// Ein Auftrag des Nutzers. Er überlebt einen Neustart.
 #[derive(Clone, Copy)]
@@ -72,6 +78,31 @@ struct Order {
     /// So viel wandert dabei, und wohin.
     step: u64,
     down: bool,
+}
+
+/// Was nach dem laufenden Auftrag kommt. Höchstens einer wartet, er überlebt einen Neustart und liegt neben dem Plan, damit
+/// ältere Versionen den Plan weiter lesen können.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct Next {
+    amount: u64,
+    down: bool,
+    /// Passte nicht mehr, als er an der Reihe war. Bleibt, bis es der Nutzer gelesen hat.
+    dropped: bool,
+}
+
+impl Next {
+    fn read(wallet: &crate::wallet::Wallet, data: &[u8]) -> Option<Self> {
+        let raw = seal::open(wallet, NEXT, data.strip_prefix(HEADER)?)?;
+        let mut r = Reader::new(&raw);
+        let amount = r.u64().ok()?;
+        let [down, dropped] = r.array().ok()?.map(|b: u8| b == 1);
+        r.finish().ok()?;
+        Some(Next { amount, down, dropped })
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&self.amount.to_le_bytes()[..], &[self.down.into(), self.dropped.into()]].concat()
+    }
 }
 
 /// Was in Marble Run liegen soll.
@@ -106,6 +137,9 @@ impl Plan {
 pub struct Pocket {
     /// `None`: Der Nutzer hat noch nichts bestellt, oder er kommt von einer Version vor 0.7.1.
     plan: Option<Plan>,
+    next: Option<Next>,
+    /// Auf dieser Höhe war der vorgemerkte Auftrag zum ersten Mal an der Reihe.
+    due: Option<u64>,
     /// Der letzte Auftrag scheiterte, weil sich kein Vermittler meldete.
     failed: bool,
     /// Hinweise zu viel Guthaben oder langem Warten sind gelesen, bis zum nächsten Start.
@@ -199,7 +233,7 @@ impl Run<'_> {
         let mut prints = vec![];
         let is_new = |h: &String| host::read(self.params, h).is_some_and(|(_, p)| !prints.contains(&p) && (prints.push(p), true).1);
         let hosts = hosts.into_iter().filter(is_new).collect();
-        self.pocket = Pocket { hosts: Some(hosts), plan: self.stored_plan()?, ..Pocket::default() };
+        self.pocket = Pocket { hosts: Some(hosts), plan: self.stored_plan()?, next: self.stored_next()?, ..Pocket::default() };
         Ok(String::new())
     }
 
@@ -207,6 +241,56 @@ impl Run<'_> {
         let Some(data) = self.vault.get("plan")? else { return Ok(None) };
         // Unlesbar heißt: Wir wissen nicht, was er wollte, und lassen alles, wie es ist.
         Ok(Some(Plan::read(&self.wallet, &data).unwrap_or_default()))
+    }
+
+    /// Unlesbar heißt hier: nichts vorgemerkt. Dann bewegt sich auch nichts.
+    fn stored_next(&self) -> Result<Option<Next>, String> {
+        Ok(self.vault.get("next")?.and_then(|data| Next::read(&self.wallet, &data)))
+    }
+
+    fn set_next(&mut self, next: Option<Next>) -> Fatal {
+        match next {
+            Some(next) => self.vault.put("next", [HEADER, &seal::close(&self.wallet, NEXT, &next.encode())?].concat()),
+            None if self.pocket.next.is_some() => self.vault.remove("next"),
+            None => {}
+        }
+        (self.pocket.next, self.pocket.due) = (next, None);
+        Ok(())
+    }
+
+    /// Was wartet.
+    fn waiting(&self) -> Option<Next> {
+        self.pocket.next.filter(|n| !n.dropped && self.pocket.leaving.is_none())
+    }
+
+    /// Nimmt zurück, was noch nicht begonnen hat.
+    pub(super) fn undo(&mut self) -> Result<Reply, String> {
+        if self.waiting().is_none() {
+            return Ok(Err("Es hat schon begonnen und lässt sich nicht mehr zurücknehmen".into()));
+        }
+        self.set_next(None)?;
+        Ok(Ok(String::new()))
+    }
+
+    /// Der laufende Auftrag ist fertig, der vorgemerkte kommt dran. Passt er nicht mehr, entfällt er, und die App sagt es.
+    fn start_next(&mut self) -> Fatal {
+        let Some(next) = self.waiting().filter(|_| self.height > 0 && !self.is_shifting()) else { return Ok(()) };
+        let mut amount = next.amount;
+        if !next.down {
+            // Ohne Antwort der Node eben beim nächsten Mal.
+            let Some(free) = self.free_money() else { return Ok(()) };
+            let most = LIMIT.saturating_sub(self.inside()).min(free.saturating_sub(SPARE));
+            let since = *self.pocket.due.get_or_insert(self.height);
+            if most + SLACK < amount && self.height < since + FREE_REORG {
+                // Vielleicht wartet nur Wechselgeld auf seinen Block.
+                return Ok(());
+            }
+            if most + SLACK >= amount {
+                amount = amount.min(most);
+            }
+        }
+        let fits = self.start_order(amount, next.down)?.is_ok_and(|answer| answer.is_empty());
+        if fits { Ok(()) } else { self.set_next(Some(Next { dropped: true, ..next })) }
     }
 
     fn set_plan(&mut self, plan: Plan) -> Fatal {
@@ -226,32 +310,60 @@ impl Run<'_> {
         self.pocket.plan.is_some_and(|p| p.order.is_some()) || self.seeking.iter().any(|s| s.amount.is_some()) || !self.pocket.ending.is_empty() || self.entries.iter().any(shifts)
     }
 
-    /// Lädt `amount` auf oder zahlt so viel aus. Antwort `all`: Bliebe zu wenig übrig, dann lieber alles.
+    /// Lädt `amount` auf oder zahlt so viel aus. Antwort `all`: Bliebe zu wenig übrig, dann lieber alles. Läuft noch ein
+    /// Auftrag, kommt dieser danach.
     pub(super) fn order(&mut self, amount: u64, down: bool) -> Result<Reply, String> {
-        if self.pocket.leaving.is_some() || self.is_shifting() {
+        if self.pocket.leaving.is_some() {
             return Ok(Err(BUSY.into()));
         }
-        let inside = self.inside();
+        if self.waiting().is_some() {
+            return Ok(Err(TAKEN.into()));
+        }
+        if !self.is_shifting() {
+            return self.start_order(amount, down);
+        }
+        // Gerechnet wird mit dem, was am Ende des laufenden Auftrags dort liegt.
+        let state = self.overview();
+        let after = state.lines().find_map(|l| l.strip_prefix("after ")?.split(' ').next()?.parse().ok()).unwrap_or_else(|| self.inside());
+        if let Err(answer) = self.may_order(after, amount, down) {
+            return Ok(answer);
+        }
+        self.set_next(Some(Next { amount, down, dropped: false }))?;
+        Ok(Ok(String::new()))
+    }
+
+    /// Passt der Auftrag, wenn `inside` in Marble Run liegt? Liefert, was danach dort liegt, oder die Antwort.
+    fn may_order(&self, inside: u64, amount: u64, down: bool) -> Result<u64, Reply> {
         let total = if down { inside.saturating_sub(amount) } else { inside.saturating_add(amount) };
         if down && total < LEAST {
-            return Ok(Ok("all".into()));
+            return Err(Ok("all".into()));
         }
         if self.pocket.hosts.as_ref().is_none_or(Vec::is_empty) {
-            return Ok(Err("Es ist noch kein Vermittler bekannt".into()));
+            return Err(Err("Es ist noch kein Vermittler bekannt".into()));
         }
         if !down {
             if amount < LEAST {
-                return Ok(Err("Lade mindestens 1 Marble auf, sonst lohnt sich die Netzgebühr nicht".into()));
+                return Err(Err("Lade mindestens 1 Marble auf, sonst lohnt sich die Netzgebühr nicht".into()));
             }
             if total > LIMIT {
-                return Ok(Err("So viel geht vorerst nicht in Marble Run".into()));
+                return Err(Err("So viel geht vorerst nicht in Marble Run".into()));
             }
-            if self.free_money().is_none_or(|free| amount.saturating_add(SPARE) > free) {
-                return Ok(Err(crate::words::TOO_MUCH.into()));
-            }
+        }
+        Ok(total)
+    }
+
+    fn start_order(&mut self, amount: u64, down: bool) -> Result<Reply, String> {
+        let total = match self.may_order(self.inside(), amount, down) {
+            Ok(total) => total,
+            Err(answer) => return Ok(answer),
+        };
+        if !down && self.free_money().is_none_or(|free| amount.saturating_add(SPARE) > free) {
+            return Ok(Err(crate::words::TOO_MUCH.into()));
         }
         let auto = self.pocket.plan.is_some_and(|p| p.auto);
         self.set_plan(Plan { amount: total, auto, order: Some(Order { since: self.height, step: amount.max(1), down }) })?;
+        // Beides kommt zusammen auf die Platte: Nach einem Absturz läuft er nicht zweimal.
+        self.set_next(None)?;
         (self.pocket.failed, self.pocket.hold, self.pocket.tended) = (false, None, 0);
         // Wer vorhin nicht antwortete, bekommt eine neue Gelegenheit. Bei wem schon etwas liegt, den rufen wir ohnehin an.
         let known: Vec<_> = self.entries.iter().filter(|e| e.is_pocket()).filter_map(|e| e.print).collect();
@@ -267,6 +379,9 @@ impl Run<'_> {
 
     /// Der Hinweis auf den neuen Weg ist gelesen.
     pub(super) fn noted(&mut self) -> Fatal {
+        if self.pocket.next.is_some_and(|n| n.dropped) && !self.pocket.failed {
+            return self.set_next(None);
+        }
         if self.direct.aged && !self.pocket.failed {
             self.is_aged(false);
             return Ok(());
@@ -279,6 +394,10 @@ impl Run<'_> {
 
     fn end_order(&mut self, failed: bool) -> Fatal {
         self.pocket.failed = failed;
+        if failed {
+            // Meldet sich kein Vermittler, ginge auch der nächste nicht. Der Hinweis gilt für beide.
+            self.set_next(None)?;
+        }
         let plan = self.pocket.plan.unwrap_or_default();
         self.set_plan(Plan { order: None, ..plan })
     }
@@ -286,6 +405,7 @@ impl Run<'_> {
     /// Für die Anzeige: `GUTHABEN UNTERWEGS up|down REST DAUER NACHLADEN HINWEIS`. Während ein Auftrag läuft, gibt es
     /// alte und neue Kanäle nebeneinander. Das soll niemand sehen, sondern nur, was er bestellt hat. Ist etwas unterwegs,
     /// folgt `after GUTHABEN FRÜHESTENS SPÄTESTENS`: So viel liegt am Ende hier, und in so vielen Blöcken ist es so weit.
+    /// `next BETRAG up|down` ist vorgemerkt und darin schon enthalten.
     pub(super) fn show(&self, [opening, closing]: [u64; 2]) -> String {
         let order = self.pocket.plan.and_then(|p| p.order);
         let live = || self.entries.iter().filter(|e| !e.closed && !e.gone && e.over.is_none());
@@ -348,6 +468,7 @@ impl Run<'_> {
         let away = live().filter_map(|e| e.away.filter(|_| e.print.is_some() && e.is_live())).min();
         let note = match () {
             () if self.pocket.failed => "failed",
+            () if self.pocket.next.is_some_and(|n| n.dropped) => "dropped",
             () if self.direct.aged => "copy",
             () if self.pocket.leaving.is_some() => "-",
             () if !self.pocket.hushed && away.is_some_and(|since| self.height >= since + delay) && !live().any(Entry::is_ready) => "away",
@@ -361,10 +482,26 @@ impl Run<'_> {
         if self.pocket.leaving.is_some() && inside > 0 {
             (moving, inside, after, down) = (moving + inside, 0, 0, true);
         }
+        let next = self.waiting();
+        if let Some(n) = next {
+            // Auch er zählt vom Klick an. Zwischen den beiden Aufträgen sieht es schon aus, als liefe er.
+            if moving == 0 {
+                (after, moving, down, left, whole, span) = (inside, n.amount, n.down, FREE_REORG, FREE_REORG, [0, 0]);
+                if down {
+                    moving = moving.min(inside);
+                    inside -= moving;
+                }
+            }
+            after = if n.down { after.saturating_sub(n.amount) } else { after + n.amount };
+            span = [span[0] + TURN[0], span[1] + TURN[1]];
+        }
         let mut text = format!("{inside} {moving} {} {left} {whole} {auto} {note}", if down { "down" } else { "up" });
         if moving > 0 {
             let soonest = span[0].max(1);
             text += &format!("\nafter {after} {soonest} {}", span[1].max(soonest));
+        }
+        if let Some(n) = next {
+            text += &format!("\nnext {} {}", n.amount, if n.down { "down" } else { "up" });
         }
         text
     }
@@ -372,7 +509,7 @@ impl Run<'_> {
     /// Schließt alles gemeinsam, was gerade geht, und sagt, wie viel dadurch frei wird. Läuft ein Auftrag, nichts: Sonst
     /// ginge der alte Kanal zu, bevor der neue da ist, und das meiste läge schon im neuen.
     pub(super) fn collect(&mut self) -> Reply {
-        if self.pocket.plan.is_some_and(|p| p.order.is_some()) {
+        if self.waiting().is_some() || self.pocket.plan.is_some_and(|p| p.order.is_some()) {
             return Ok("0".into());
         }
         self.pocket.hold = Some(Instant::now() + HOLD);
@@ -384,6 +521,7 @@ impl Run<'_> {
     /// Alles zurück auf die Kette, notfalls ohne den Vermittler.
     pub(super) fn turn_off(&mut self) -> Result<Reply, String> {
         self.set_plan(Plan::default())?;
+        self.set_next(None)?;
         self.pocket = Pocket { leaving: Some(Instant::now()), plan: self.pocket.plan, ..Pocket::default() };
         self.seeking.retain(|s| s.amount.is_none());
         Ok(Ok(String::new()))
@@ -398,6 +536,7 @@ impl Run<'_> {
         if let Some(since) = self.pocket.leaving {
             return self.empty_pocket(since);
         }
+        self.start_next()?;
         self.end_channels()?;
         self.move_up()?;
         self.close_orphans()?;

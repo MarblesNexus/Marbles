@@ -310,7 +310,7 @@ fn view_line(line: &str) -> String {
         Some("hint") => 3,
         Some("wait") => 6,
         Some("says" | "clock") => 1,
-        Some("note" | "order") => 3,
+        Some("note" | "order" | "next") => 3,
         Some("entry") => 8,
         _ => return line.into(),
     };
