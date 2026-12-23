@@ -23,7 +23,9 @@ func check(_ ok: Bool, _ what: String) {
     check(Language.current == .de && tr("Übersicht") == "Übersicht" && Money.text(0) == "0,00", "und zurück auf Deutsch")
     check(hex("ä b") == "c3a42062", "Passwort als Hex")
     let long = "tmarble1" + String(repeating: "ab", count: 34) + "c"
-    check(twoLines(long).replacingOccurrences(of: "\n", with: "") == long, "Adresse in zwei Zeilen vollständig")
+    check(twoLines(long).replacingOccurrences(of: "\n", with: "") == long && twoLines(long).split(separator: "\n").count == 2, "Adresse in zwei Zeilen vollständig")
+    let full = "tmarble1" + String(repeating: "ab", count: 85)
+    check(twoLines(full).replacingOccurrences(of: "\n", with: "") == full && twoLines(full).split(separator: "\n").count == 4, "lange Adresse in vier Zeilen vollständig")
 
     for p in Phrase.allCases { check(p.text != p.rawValue && p.text.count > 10, "Satz \(p.rawValue) kommt aus dem Kern") }
     let hint = Snapshot("hint bad rival Nimm nichts an\nhint neu etwas Neues").hints
@@ -35,6 +37,17 @@ func check(_ ok: Bool, _ what: String) {
     check(about("entry in 3 1 1 0 a good x") == .aboutSafe && about("entry self 3 1 1 0 a good x") == .aboutOwn && about("entry in 3 1 1 0 quick-1-0 good x") == .aboutInstant, "Erklärung danach")
     let held = Snapshot("wait out 1 0 held-0 warn x\nwait out 1 0 a warn x").entries
     check(held.first?.about == .aboutHeld && held.map(\.canSpeedUp) == [false, true], "Wartet auf den Empfänger")
+    let open = Snapshot("wait out 5 1 lock-a info noch unterwegs ✓ · x\nwait out 5 1 lock-b warn x\nentry out 3 1 1 0 lost-c warn x").entries
+    check(open.map(\.about) == [.aboutLocked, .aboutLeaving, .aboutUnclear] && open.map(\.canSpeedUp) == [false, false, false] && open[2].isQuick, "Zahlungen an eine Adresse, die noch offen sind")
+    let shown = Snapshot("receive lang\nshort kurz\nreach off\norder id1 back Nicht gesendet.\norder id2 neu x")
+    check(shown.address == "lang" && shown.short == "kurz" && shown.reach == false && shown.orders == [Order(id: "id1", state: .back, text: "Nicht gesendet.")], "lange Adresse, Schalter und offene Aufträge")
+    let now = Target(address: "a", answer: "address 50 7 tag:cc vault:chain:9 again")
+    check(now?.line == "send-now cc a 0.00000050 again" && now?.most == 9 && now?.vaultLine == "send a 0.00000050" && now?.vault == .fee(9, busy: false), "sofort an eine Adresse")
+    check(now?.asks(free: 50) == false && now?.asks(free: 49) == true && now?.about.contains("eine zweite") == true, "Passwort nur, wenn es nötig ist")
+    let alone = Target(address: "a", answer: "address 50 7"), slow = Target(address: "a", answer: "address 50 chain:9 bill")
+    check(now?.vaultAbout?.contains("eine zweite") == true && alone?.most == 0 && slow?.most == nil, "Netzgebühr und Hinweis auf eine offene Zahlung")
+    check(alone?.vault == nil && alone?.about.contains("wird nichts gesendet") == true, "ohne Tresor kein zweiter Weg")
+    check(slow?.line == "send a 0.00000050" && slow?.asks(free: 100) == true && slow?.isFaster == true, "über die Kette immer mit Passwort")
     let moved = Snapshot("balance 90 0 0\ninstant ready 9 0 0 0 0\nrun 90 9 0 up 0 0 0 - 0\nmove self 5 50 10 1 b\nentry in 3 30 100 0 a good x")
     check(moved.entries.count == 1 && moved.entries[0].depth(5) == "3 Bestätigungen, Block 3" && moved.history.map(\.total) == [0, 100, 99], "Umbuchungen kennt nur die Kurve")
     let quick = Snapshot("balance 5 0 0\ninstant ready 7 1 2 9 100\nrun 5 7 3 up 6 10 1 much 0\nsays Bezahlen und empfangen in Sekunden.\nroad 0,00000003 Marbles unterwegs\nnote much 4 Zu viel hier\nentry in 3 1000 4 0 quick-1000-0 good gehört dir ✓✓")
@@ -110,6 +123,12 @@ func check(_ ok: Bool, _ what: String) {
     let again = store("a")
     await again.start()
     check(again.stage == .wallet && again.view.height == 7, "zweites Fenster zeigt dieselbe Wallet")
+    a.sent("vault 700")
+    check(a.note?.text.contains("kommt jetzt aus dem Tresor") == true && a.note?.good == true, "Ansage beim Wechsel zum Tresor")
+    a.sent("waits")
+    check(a.note?.text == Phrase.still.text && a.note?.good == false, "noch unterwegs")
+    a.sent("unknown")
+    check(a.note?.text == Phrase.unknown.text && a.note?.good == false, "keine Antwort heißt nicht nicht bezahlt")
     a.shutDown()
     b.shutDown()
     // Die Anzeige allein beweist nichts, sie kann noch die alte sein. Bauen kann nur, wer eine laufende Node hat.

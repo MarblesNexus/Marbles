@@ -102,7 +102,7 @@ impl Host {
             let mut sides = [None, None];
             let secret = bytes("secret", n);
             for (secret, by_host) in [(secret, false), (host::counter(&secret), true)] {
-                let mut entry = Entry::new(secret, bytes("nonce", 2 * n + usize::from(by_host)), wallet.address_at(0), None, HEIGHT);
+                let mut entry = Entry::new(secret, bytes("nonce", 2 * n + usize::from(by_host)), wallet.address(), None, HEIGHT);
                 let (at, output, mut customer) = open_channel(&params, &wallet, &mut entry, n, by_host, room(n));
                 if seats && !by_host {
                     change(&mut customer, entry.channel.as_mut().unwrap(), Change::Pay(3 * COIN));
@@ -134,7 +134,7 @@ impl Host {
         let late = Arc::new(AtomicU64::new(0));
         let (home, count, behind) = (dir.clone(), asked.clone(), late.clone());
         let thread = std::thread::spawn(move || {
-            let own = wallet.address_at(0).encode(Params::regtest().address_prefix);
+            let own = wallet.address().encode(Params::regtest().address_prefix);
             let tip = || Tip { height: HEIGHT, clock: HEIGHT, time: crate::ledger::now() - behind.load(Ordering::Relaxed), rate: CALM };
             let mut node = |line: &str| {
                 count.fetch_add(1, Ordering::Relaxed);

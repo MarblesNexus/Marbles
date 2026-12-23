@@ -11,7 +11,9 @@
 //! Speichern nicht, hört das Programm auf.
 
 mod atlas;
+mod cards;
 mod desk;
+mod direct;
 mod host;
 mod link;
 mod load;
@@ -34,13 +36,15 @@ use crate::channel::{Bid, Card, Change, Channel, Deal, FINAL, MAX_CHANGES, MAX_L
 use crate::codec::{DecodeError, Reader};
 use crate::coins::{Utxo, point_bytes, read_point};
 use crate::conditions::{KeyId, Part, is_split, secrets_in, update_in};
+use crate::book::Book;
 use crate::crypto::{Address, Hash, KeyPair, sha256, tagged_hash};
 use crate::dial::{Links, Target};
 use crate::ledger::{format_amount, now};
+use crate::mailbox::{Parcel, SEALED_CARD};
 use crate::params::{FREE_REORG, Params};
 use crate::signer::{Found, Purse as Coins, Signer, Spot, read_found, read_tx};
 use crate::types::{OutPoint, Transaction, TxOutput};
-use crate::wallet::{Key, Slot, Wallet, is_mature};
+use crate::wallet::{Funds, Key, Slot, Wallet, is_mature};
 use crate::words::typed_amount;
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -48,6 +52,7 @@ use link::{Doors, HostKey, Link, Listener, Pass};
 pub use desk::{Desk, split_hosts};
 pub use service::{Service, Setup, USE_CHAIN};
 use atlas::{Atlas, Badge, Page, Pace};
+use cards::Deposit;
 use post::{Receiver, Sender, post};
 use roster::{Reader as Asks, Roster, Round};
 use route::{Invoice, MAX_HOSTS, MAX_REACH, Order, Payment, Task};
@@ -170,6 +175,33 @@ enum Packet {
     Room,
     /// Der Kunde hat eine Rechnung geschrieben. Darin steht diese Zahl, siehe `Hint`.
     Expects(Bytes32),
+    /// Geht wie `Backs` vor `Role` hinaus: Der Absender kennt die Pakete darunter. Ohne das bekommt er keines davon, denn ein
+    /// unbekanntes Paket beendet die Leitung.
+    Boxes,
+    /// Der Kunde legt Karten ab, siehe `cards`.
+    Stock(Vec<Deposit>),
+    /// Zu jeder Nummer: Liegt sie jetzt da?
+    Stocked(Vec<(Bytes32, bool)>),
+    /// Fragt nach der Karte mit dieser Nummer.
+    AskBox(Bytes32),
+    Box(Bytes32, Option<Box<[u8; SEALED_CARD]>>),
+    /// Geht jedem `Orders` voraus, in dem es gebraucht wird. Leer: Wir haben keines.
+    Parcel(Hash, Option<Box<Parcel>>),
+    AskParcel(Hash),
+}
+
+/// Eines von fester Länge oder keines.
+fn put_maybe(b: &mut Vec<u8>, data: Option<&[u8]>) {
+    b.push(data.is_some().into());
+    b.extend(data.unwrap_or_default());
+}
+
+fn read_maybe<const N: usize>(r: &mut Reader) -> Result<Option<Box<[u8; N]>>, DecodeError> {
+    match r.u8()? {
+        0 => Ok(None),
+        1 => Ok(Some(Box::new(r.array()?))),
+        _ => Err(DecodeError),
+    }
 }
 
 fn put_part(b: &mut Vec<u8>, part: &Part) {
@@ -301,6 +333,38 @@ impl Packet {
                 b.push(24);
                 b.extend(alias);
             }
+            Packet::Boxes => b.extend([21, 3]),
+            Packet::Stock(cards) => {
+                b.push(25);
+                b.extend((cards.len() as u32).to_le_bytes());
+                cards.iter().for_each(|c| c.put(&mut b));
+            }
+            Packet::Stocked(list) => {
+                b.push(26);
+                b.extend((list.len() as u32).to_le_bytes());
+                for (number, is_held) in list {
+                    b.extend(number);
+                    b.push((*is_held).into());
+                }
+            }
+            Packet::AskBox(number) => {
+                b.push(27);
+                b.extend(number);
+            }
+            Packet::Box(number, card) => {
+                b.push(28);
+                b.extend(number);
+                put_maybe(&mut b, card.as_ref().map(|c| &c[..]));
+            }
+            Packet::Parcel(hash, parcel) => {
+                b.push(29);
+                b.extend(hash.0);
+                put_maybe(&mut b, parcel.as_ref().map(|p| &p[..]));
+            }
+            Packet::AskParcel(hash) => {
+                b.push(30);
+                b.extend(hash.0);
+            }
         }
         b
     }
@@ -342,11 +406,24 @@ impl Packet {
             20 => Packet::Room,
             21 => match r.u8()? {
                 2 => Packet::Backs,
+                3 => Packet::Boxes,
                 role => Packet::Role(role == 1),
             },
             22 => Packet::Badge(Badge::read(&mut r)?),
             23 => Packet::Page(Arc::new(Page::read(&mut r)?)),
             24 => Packet::Expects(r.array()?),
+            25 => {
+                let count = Some(r.count(Deposit::LEN)?).filter(|n| *n <= cards::MAX_BUNDLE).ok_or(DecodeError)?;
+                Packet::Stock((0..count).map(|_| Deposit::read(&mut r)).collect::<Result<_, _>>()?)
+            }
+            26 => {
+                let count = Some(r.count(33)?).filter(|n| *n <= cards::MAX_BUNDLE).ok_or(DecodeError)?;
+                Packet::Stocked((0..count).map(|_| Ok((r.array()?, r.u8()? == 1))).collect::<Result<_, _>>()?)
+            }
+            27 => Packet::AskBox(r.array()?),
+            28 => Packet::Box(r.array()?, read_maybe(&mut r)?),
+            29 => Packet::Parcel(Hash(r.array()?), read_maybe(&mut r)?),
+            30 => Packet::AskParcel(Hash(r.array()?)),
             _ => return Err(DecodeError),
         };
         r.finish()?;
@@ -462,6 +539,13 @@ struct Entry {
     hosts: Option<bool>,
     /// Kennt sie Ersatzschlüssel?
     backs: bool,
+    /// Kennt sie Postfächer, siehe `Packet::Boxes`?
+    boxes: bool,
+    /// Päckchen, deren Sperre noch kommt.
+    wrapped: VecDeque<(Hash, Box<Parcel>)>,
+    /// Nach diesen Päckchen haben wir gefragt. `true`: Die Antwort ist da.
+    asked_parcels: HashMap<Hash, bool>,
+    paces: direct::Paces,
     /// Bewiesene Nummer der Gegenseite, falls sie Gastgeber ist, und wen man über sie erreicht.
     host: Option<Bytes32>,
     reach: BTreeMap<Bytes32, u8>,
@@ -546,6 +630,10 @@ impl Entry {
             moves: (0, None),
             hosts: None,
             backs: false,
+            boxes: false,
+            wrapped: VecDeque::new(),
+            asked_parcels: HashMap::new(),
+            paces: direct::Paces::default(),
             shown: false,
             stowed: None,
             parcel: None,
@@ -706,7 +794,9 @@ impl Entry {
         (self.link, self.synced, self.asked, self.passing) = (None, false, false, false);
         self.out.clear();
         self.held.clear();
-        (self.hosts, self.backs) = (None, false);
+        (self.hosts, self.backs, self.boxes) = (None, false, false);
+        self.wrapped.clear();
+        self.asked_parcels.clear();
         (self.shown, self.stowed) = (false, None);
         self.forget_guard();
         self.announced.clear();
@@ -826,6 +916,8 @@ struct Run<'a> {
     shelf: safe::Shelf,
     history: service::History,
     pocket: pocket::Pocket,
+    /// Zahlungen an eine Adresse statt auf eine Rechnung.
+    direct: direct::Direct,
     /// Eigene Zahlungen, die auf ihre Bestätigung warten, je ausgegebenem Guthaben.
     pushes: HashMap<OutPoint, Push>,
     watched: Watchlist,
@@ -892,6 +984,7 @@ fn serve(wallets: Wallets, password: &str, listen: Option<SocketAddr>, events: S
     let (atlas, watched) = (Atlas::new(wallet.host_key()), watch::load(&vault)?);
     let history = service::History::open(&vault, &wallet)?;
     let shelf = safe::Shelf::open(&vault)?;
+    let direct = direct::Direct::open(&vault, &wallet, params)?;
     let doors = Doors::new(hosting.then(|| HostKey::new(&wallet)));
     let listener = listen.map(|addr| link::listen(addr, doors.clone(), events.clone())).transpose().map_err(|e| e.to_string())?;
     let spare = hosting.then(|| KeyPair::slh_dsa(&wallet.channel_spare()).id());
@@ -931,6 +1024,7 @@ fn serve(wallets: Wallets, password: &str, listen: Option<SocketAddr>, events: S
         shelf,
         history,
         pocket: pocket::Pocket::default(),
+        direct,
         pushes: HashMap::new(),
         watched,
         teams,
@@ -949,6 +1043,7 @@ fn serve(wallets: Wallets, password: &str, listen: Option<SocketAddr>, events: S
         broken: None,
     };
     run.entries.iter().filter(|e| e.peer.is_none() && !e.closed).for_each(|e| run.doors.open(e.secret));
+    run.pledge();
     ready();
     let result = run.main(inbox);
     // Was schon unterschrieben ist, soll den anderen noch erreichen.
@@ -1042,7 +1137,7 @@ type Fatal = Result<(), String>;
 
 impl Run<'_> {
     fn main(&mut self, inbox: &Receiver) -> Fatal {
-        self.said.push("Bereit. Befehle: invite, open CODE BETRAG, find VERMITTLER, friend CODE, request BETRAG, pay BETRAG, pay RECHNUNG, status, close, close-alone, close-all, close-rescue, quit".into());
+        self.said.push("Bereit. Befehle: invite, open CODE BETRAG, find VERMITTLER, friend CODE, request BETRAG, pay BETRAG, pay RECHNUNG, address, address new, receive on, receive off, send ADRESSE BETRAG, sends, send-chain NUMMER, send-drop NUMMER, status, close, close-alone, close-all, close-rescue, quit".into());
         self.look_at_chain()?;
         let (mut looked, mut pinged, mut rest) = (Instant::now(), Instant::now(), LOOK_AT_CHAIN);
         loop {
@@ -1302,6 +1397,19 @@ impl Run<'_> {
             ["pay", invoice] if Invoice::is(invoice) => self.pay_invoice(invoice, None).map(|()| String::new()),
             ["pay", amount] => self.wish_to_pay(amount, None)?,
             ["pay", amount, name] => self.wish_to_pay(amount, Some(name))?,
+            // An eine Adresse, sofort oder sonst über die Kette, siehe `direct`.
+            ["send", to, amount] => self.send_typed(to, amount, false)?,
+            ["send", to, amount, "again"] => self.send_typed(to, amount, true)?,
+            // Was daraus wurde, steht schon in den Meldungen.
+            ["send-chain", id] => match self.send_by_chain(id, u64::MAX)? {
+                Err(why) if self.said.last() != Some(&why) => Err(why),
+                _ => Ok(String::new()),
+            },
+            ["send-drop", id] => self.drop_sending(id)?,
+            ["sends"] => Ok(self.sends()),
+            ["address"] => self.show_address(false)?,
+            ["address", "new"] => self.show_address(true)?,
+            ["receive", how @ ("on" | "off")] => Ok(self.switch_receiving(*how == "on")),
             ["status"] => Ok(self.status()),
             ["close"] => match self.entries.iter().position(Entry::is_open) {
                 Some(i) => {
@@ -1366,9 +1474,13 @@ impl Run<'_> {
         let text = (self.node)(question)?;
         let address = Address::decode(&text, self.params.address_prefix).ok_or("ungültige Adresse")?;
         // Hierhin geht am Ende das ganze Geld: Es muss wirklich unsere sein.
-        let (mut book, wallet) = (crate::book::Book::open(&self.wallet_dir.join("wallet.txt")).map_err(|e| e.to_string())?, &self.wallet);
-        let own = book.check(wallet).is_ok() && book.find(&address).is_some_and(|i| wallet.address_at(i) == address);
+        let book = self.checked_book()?;
+        let own = book.find(&address).is_some_and(|own| self.wallet.address_at(own) == address);
         own.then_some(address).ok_or("Die Node nennt eine fremde Adresse".into())
+    }
+
+    fn checked_book(&mut self) -> Result<Book, String> {
+        Signer { dir: self.wallet_dir, params: self.params, node: &mut *self.node }.checked_book(&self.wallet)
     }
 
     fn invite(&mut self) -> Result<usize, String> {
@@ -1486,6 +1598,7 @@ impl Run<'_> {
         let e = &mut self.entries[i];
         e.link = Some(link);
         e.send(Packet::Backs);
+        e.send(Packet::Boxes);
         e.send(Packet::Role(self.hosting));
         ticket.into_iter().chain(codes).for_each(|p| e.send(p));
         let first = match &e.channel {
@@ -1604,6 +1717,13 @@ impl Run<'_> {
             Packet::Backs => e.backs = true,
             Packet::Role(hosts) => e.hosts = Some(hosts),
             Packet::Expects(alias) => self.expects(i, alias),
+            Packet::Boxes => self.knows_boxes(i),
+            Packet::Stock(cards) => self.stock(i, cards)?,
+            Packet::Stocked(list) => self.stocked(i, list)?,
+            Packet::AskBox(number) => self.show_box(i, number),
+            Packet::Box(number, card) => self.got_box(i, number, card),
+            Packet::Parcel(hash, parcel) => self.got_parcel(i, hash, parcel),
+            Packet::AskParcel(hash) => self.show_parcel(i, hash),
             Packet::Badge(badge) => return Ok(self.meets(i, &badge)),
             // Vermittler rechnen es sich aus dem Atlas selbst aus.
             Packet::Reach(list) if e.host.is_some() && !self.hosting => {
@@ -1636,9 +1756,8 @@ impl Run<'_> {
 
     /// Bezahlt aus dem Guthaben auf der Kette, verschickt aber noch nichts.
     fn own_payment(&mut self, to: Address, amount: u64) -> Result<Transaction, String> {
+        let book = self.checked_book()?;
         let mut signer = Signer { dir: self.wallet_dir, params: self.params, node: &mut *self.node };
-        let mut book = crate::book::Book::open(&self.wallet_dir.join("wallet.txt")).map_err(|e| e.to_string())?;
-        book.check(&self.wallet)?;
         signer.prepare(&self.wallet, &book, Key::Everyday, to, amount, u64::MAX)
     }
 
@@ -1708,8 +1827,12 @@ impl Run<'_> {
             e.synced = told == now;
         }
         e.synced |= is_newest;
+        let mut wrapped = vec![];
         for change in &changes {
             let Change::Lock { hash, .. } = change else { continue };
+            if let Some(at) = e.wrapped.iter().position(|(h, _)| h == hash) {
+                wrapped.extend(e.wrapped.remove(at));
+            }
             let Some(at) = e.announced.iter().position(|o| o.hash == *hash) else { continue };
             let order = e.announced.remove(at).expect("eben gefunden");
             if !e.tasks.iter().any(|t| t.order.hash == order.hash) {
@@ -1722,10 +1845,21 @@ impl Run<'_> {
             // Nach einer schlichten Zahlung folgt eher noch eine von uns.
             e.passing = paid.iter().any(|c| !matches!(c, Change::Pay(_)));
         }
-        // War ein Räumungscode dabei, gehört uns ab jetzt der andere Platz.
+        for (hash, parcel) in wrapped {
+            self.keep_parcel(hash, parcel);
+        }
         for change in &changes {
-            if let Change::Redeem(code) = change {
-                self.cleared(code)?;
+            match change {
+                // War ein Räumungscode dabei, gehört uns ab jetzt der andere Platz.
+                Change::Redeem(code) => self.cleared(code)?,
+                Change::Reject(hash) => self.returned(i, hash)?,
+                _ => {}
+            }
+        }
+        if now > number && is_newest {
+            self.lose_track(i)?;
+            if now > number + 1 {
+                self.is_aged(true);
             }
         }
         if is_lasting {
@@ -1783,6 +1917,7 @@ impl Run<'_> {
                 Ok(message) => {
                     self.entries[i].since.get_or_insert_with(Instant::now);
                     self.save(i)?;
+                    self.locks_direct(i, &orders)?;
                     orders.chunks(MAX_ORDERS).for_each(|o| self.entries[i].send(Packet::Orders(o.to_vec())));
                     self.entries[i].send(Packet::Channel(message));
                 }
@@ -1885,6 +2020,9 @@ impl Run<'_> {
         }
         self.tidy_teams()?;
         self.tend_pocket()?;
+        self.tend_boxes()?;
+        self.tidy_cards()?;
+        self.tend_sends()?;
         // Vor dem Teilen: Was gerade geteilt wird, ist erst mit dem nächsten Block wieder da.
         self.tend_payout();
         self.keep_change();
@@ -2057,7 +2195,7 @@ impl Run<'_> {
                 Step::Swept => {
                     self.entries[i].spent = true;
                     let since = *self.entries[i].over.get_or_insert(coins.height);
-                    return Ok(coins.height >= since + FREE_REORG && self.is_over(i));
+                    return Ok(coins.height >= since + FREE_REORG && self.is_over(i, None)?);
                 }
             }
         }
@@ -2140,7 +2278,8 @@ impl Run<'_> {
         let mut todo = act(self, None, &HashMap::new());
         // Liegt uns dabei etwas im Weg?
         let newest = self.entries[i].channel.as_ref().expect("offener Kanal").state().number;
-        let is_newest = seen.iter().filter_map(|tx| update_in(tx.unlocks.first()?)).any(|(number, _)| number >= newest);
+        let highest = seen.iter().filter_map(|tx| update_in(tx.unlocks.first()?)).map(|(number, _)| number).max();
+        let is_newest = highest.is_some_and(|number| number >= newest);
         let places: Vec<_> = todo.as_ref().map_or_else(|_| state.into_iter().collect(), |t| t.iter().map(|tx| tx.inputs[0]).collect());
         let mut rivals = HashMap::new();
         for at in places {
@@ -2178,36 +2317,44 @@ impl Run<'_> {
         let learned = wanted.clone();
         wanted.into_iter().for_each(|c| channel.remember(c));
         // Fertig ist es, wenn nichts mehr offen ist und das auch so bleibt.
+        // Wurde geräumt, sagt die Nummer des letzten Standes nichts: Was in ihm unterwegs war, kam vielleicht längst an.
+        let ended_with = highest.filter(|_| !channel.was_swept(seen));
         let last = channel.last_steps(seen);
         let known = seen.iter().zip(heights).filter(|(tx, _)| last.iter().any(|l| std::ptr::eq(*l, *tx))).map(|(_, h)| *h).max();
         e.over = channel.is_over(coins, seen).then(|| known.unwrap_or(coins.height));
         let over = e.over.is_some_and(|since| coins.height >= since + FREE_REORG);
         learned.iter().try_for_each(|code| self.cleared(code))?;
-        Ok(over && self.is_over(i) || !learned.is_empty())
+        Ok(over && self.is_over(i, ended_with)? || !learned.is_empty())
     }
 
-    /// Hier ist nichts mehr zu tun.
-    fn is_over(&mut self, i: usize) -> bool {
+    /// Hier ist nichts mehr zu tun. `last`: der Stand, der auf der Kette am Ende galt, falls einer. Nur wenn es genau der ist, den wir
+    /// kennen, sahen wir, was aus jeder Zahlung darin wurde.
+    fn is_over(&mut self, i: usize, last: Option<u64>) -> Result<bool, String> {
+        self.ends(i, last)?;
+        let is_ours = last.is_some() && last == self.entries[i].channel.as_ref().map(|c| c.state().number);
         (self.entries[i].closed, self.entries[i].ended) = (true, self.clock);
+        if !is_ours {
+            self.lose_track(i)?;
+        }
         self.unwatch(i);
         self.doors.close(&self.entries[i].secret);
         self.entries[i].unlink();
         self.said.push(format!("Kanal {}: ausgezahlt und geschlossen", self.entries[i].name()));
-        true
+        Ok(true)
     }
 
     /// Eigenes Guthaben, das eine Gebühr bezahlt, die der Kanal nicht hergibt.
     fn purse(&mut self) -> Result<FeeCoin, String> {
-        let mut book = crate::book::Book::open(&self.wallet_dir.join("wallet.txt")).map_err(|e| e.to_string())?;
-        book.check(&self.wallet)?;
+        let book = self.checked_book()?;
         let mut signer = self.signer();
         let funds: Coins = signer.coins("funds")?;
         let usable = funds.coins.iter().filter(|(_, u)| is_mature(&funds, u) && u.output.amount >= MIN_PURSE);
-        let found = usable.max_by_key(|(_, u)| u.output.amount).and_then(|(at, u)| Some((*at, u.output, book.find(&u.output.to)?)));
-        let (at, output, index) =
+        // Was ein Auftrag festhält, nur wenn es sonst nichts gibt.
+        let found = usable.max_by_key(|(at, u)| (!funds.avoids(at), u.output.amount)).and_then(|(at, u)| Some((*at, u.output, book.find(&u.output.to)?)));
+        let (at, output, own) =
             found.ok_or("Jemand hat einen alten Stand eingereicht. Zum Ersetzen fehlt ein kleines Guthaben außerhalb des Kanals")?;
         let change = signer.change(&book)?;
-        Ok(FeeCoin { at, output, slot: Rc::new(self.wallet.slot(index)), change: self.wallet.address_at(change) })
+        Ok(FeeCoin { at, output, slot: Rc::new(self.wallet.slot(own)), change: self.wallet.address_at(change) })
     }
 }
 
@@ -2280,6 +2427,22 @@ mod tests {
             assert!(Packet::decode(&[&raw[..], &[0]].concat()).is_err());
         }
         assert!(Packet::decode(&[]).is_err() && Packet::decode(&[99]).is_err());
+        let card = Deposit { stem: [1; 32], owner: [2; 32], blob: Box::new([3; SEALED_CARD]) };
+        let bundle = |n| Packet::Stock(vec![card.clone(); n]);
+        let answers = |n| Packet::Stocked(vec![([1; 32], true); n]);
+        let (full, parcel) = (cards::MAX_BUNDLE, Some(Box::new([5; std::mem::size_of::<Parcel>()])));
+        for p in [
+            Packet::Boxes, bundle(0), bundle(full), answers(full), Packet::Stocked(vec![([1; 32], false)]), Packet::AskBox([1; 32]), Packet::Box([1; 32], None),
+            Packet::Box([1; 32], Some(card.blob.clone())), Packet::Parcel(Hash([4; 32]), None), Packet::Parcel(Hash([4; 32]), parcel), Packet::AskParcel(Hash([4; 32])),
+        ] {
+            let raw = p.encode();
+            assert!(raw.len() < link::MAX_FRAME - 100, "{}", raw.len());
+            assert_eq!(format!("{:?}", Packet::decode(&raw).unwrap()), format!("{p:?}"));
+            assert!(Packet::decode(&[&raw[..], &[0]].concat()).is_err() && Packet::decode(&raw[..raw.len() - 1]).is_err());
+        }
+        assert!(Packet::decode(&bundle(full + 1).encode()).is_err() && Packet::decode(&answers(full + 1).encode()).is_err());
+        // So liest es 0.7.3: Alles außer 1 heißt „kein Vermittler“, und gleich danach kommt die richtige Antwort.
+        assert_eq!(Packet::Boxes.encode(), [21, 3]);
         // Eine erfundene Entfernung ließe sonst unsere eigene überlaufen.
         for (n, good) in [(1, true), (MAX_HOSTS - 1, true), (MAX_HOSTS, false), (255, false)] {
             assert_eq!(Packet::decode(&Packet::Reach(vec![([1; 32], n)]).encode()).is_ok(), good, "{n}");

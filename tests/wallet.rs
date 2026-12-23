@@ -1,7 +1,9 @@
 //! Die Wallet über dieselben Befehle, die auch die Kommandozeile benutzt.
 
+use marbles::book::{Book, Own};
 use marbles::chain::Error;
 use marbles::crypto::Address;
+use marbles::mailbox::Recipient;
 use marbles::ledger::{Ledger, format_amount, parse_amount};
 use marbles::params::Params;
 use marbles::pow::TestPow;
@@ -248,7 +250,7 @@ fn swapped_addresses_are_noticed() {
     let (mut a, mut evil) = (User::new("swap-a"), User::new("swap-evil"));
     let (own, foreign) = (a.address(), evil.address());
     let raw = |t: &str| hex::encode(address_of(t).to_bytes());
-    let file = a.dir.join("wallet.addresses");
+    let file = a.dir.join("wallet.addresses-v3");
     let text = std::fs::read_to_string(&file).unwrap().replace(&raw(&own), &raw(&foreign));
     std::fs::write(&file, text).unwrap();
     let dir = a.dir.clone();
@@ -617,7 +619,7 @@ fn a_payment_that_cannot_be_saved_is_not_called_failed() {
 #[test]
 fn restoring_can_be_tried_again() {
     let words = User::new("retry-source").words.clone();
-    for blocked in ["wallet.addresses.tmp", "instant"] {
+    for blocked in ["wallet.addresses.tmp", "wallet.addresses-v3.tmp", "instant"] {
         let dir = new_dir("retry");
         let (wallet, blocked) = (dir.join("wallet.txt"), dir.join(blocked));
         // Einmal steht ein Ordner im Weg, einmal eine Datei.
@@ -632,7 +634,7 @@ fn restoring_can_be_tried_again() {
         assert!(dir.join("instant/search").exists() && !dir.join("wallet.txt.new").exists());
         #[cfg(unix)]
         assert_eq!(std::os::unix::fs::PermissionsExt::mode(&std::fs::metadata(&wallet).unwrap().permissions()) & 0o777, 0o600);
-        let all = || ["wallet.txt", "wallet.addresses"].map(|f| std::fs::read(dir.join(f)).unwrap());
+        let all = || ["wallet.txt", "wallet.addresses", "wallet.addresses-v3"].map(|f| std::fs::read(dir.join(f)).unwrap());
         let before = all();
         assert_eq!(WalletFile::create(&wallet, PASSWORD).err().unwrap().kind(), std::io::ErrorKind::AlreadyExists);
         assert_eq!(all(), before);
@@ -715,4 +717,244 @@ fn a_step_sent_back_to_us_is_still_delivered() {
         assert!(a.ledger.pool.offer(&step.txid()).is_none() && !a.ledger.pool.ids().contains(&step.txid()));
         assert_eq!(a.ledger.add_tx(step.clone()), Err(Error::Conflict));
     }
+}
+
+/// Die lange Adresse zu der, die gerade unter „Empfangen“ steht.
+fn long(user: &mut User) -> String {
+    let text = user.run(&format!("address long {}", "11".repeat(32))).unwrap();
+    assert_eq!((text.len(), Address::decode(&text, "rmarble")), (178, None));
+    text
+}
+
+fn has_long(user: &User) -> bool {
+    Book::open(&user.dir.join("wallet.txt")).unwrap().has_long()
+}
+
+/// Beendet das Programm, ändert etwas im Ordner und startet es wieder.
+fn meanwhile(user: &mut User, change: impl FnOnce(&Path)) {
+    let spare = new_dir(&format!("meanwhile-{}", user.words.split(' ').take(4).collect::<Vec<_>>().join("-")));
+    // Die alte Sperre geht erst mit dem alten `Ledger`.
+    user.ledger = open(&spare);
+    change(&user.dir);
+    user.ledger = open(&user.dir);
+    std::fs::remove_dir_all(spare).unwrap();
+}
+
+#[test]
+fn both_address_forms_are_paid_spent_and_restored() {
+    let (mut a, mut b) = (User::new("both-a"), User::new("both-b"));
+    (0..10).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    let mut seen = std::collections::HashSet::new();
+    // Abwechselnd kurz und lang, dazwischen unbenutzte.
+    for amount in 1..=6 {
+        let to = if amount % 2 == 0 { long(&mut b) } else { b.address() };
+        assert!(seen.insert(to.clone()), "eine Zahlung verbraucht die Nummer für beide");
+        a.secret(&format!("send {to} {amount}")).unwrap();
+        mine(&mut [&mut a, &mut b], 0);
+        assert!(amount % 3 != 0 || b.run("address new").is_ok());
+    }
+    assert_eq!(b.total(), 2_100_000_000);
+    let history = |u: &mut User| u.run("view").unwrap().lines().filter(|l| l.starts_with("entry ")).map(String::from).collect::<Vec<_>>();
+    assert_eq!(history(&mut b).len(), 6);
+
+    let mut again = b.restored("both-again");
+    assert_eq!((again.total(), history(&mut again)), (2_100_000_000, history(&mut b)));
+    assert!(!seen.contains(&long(&mut again)) && !seen.contains(&again.address()), "schon benutzt");
+
+    // Alles auf einmal ausgeben, gemischt. Mehr als nötig kostet es nicht, und die Node nimmt es an.
+    let to = a.address();
+    again.secret(&format!("send {to} 20.9")).unwrap();
+    let tx = again.sent();
+    assert_eq!((tx.inputs.len(), tx.unlocks.len()), (6, 6));
+    let fee = again.ledger.pool.fee(&tx.txid()).unwrap();
+    let least = marbles::mempool::min_fee(tx.encode().len(), tx.inputs.len(), tx.outputs.len());
+    assert!((least..least + 5).contains(&fee), "{fee} statt {least}");
+    let faster = again.secret(&format!("speedup {}", tx.txid()));
+    assert!(faster.is_ok(), "{faster:?}");
+    let tx = again.sent();
+    a.ledger.add_tx(tx).unwrap();
+    mine(&mut [&mut a, &mut b, &mut again], 0);
+    assert!(again.total() < 10_000_000);
+    assert_eq!(b.total(), again.total());
+
+    // Auch der Ersatzschlüssel kommt an beide.
+    for to in [b.address(), long(&mut b)] {
+        a.secret(&format!("send {to} 1")).unwrap();
+        mine(&mut [&mut a, &mut b], 0);
+        (0..3).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    }
+    let to = a.address();
+    b.secret(&format!("rescue {to} 1.9")).unwrap();
+    a.ledger.add_tx(b.sent()).unwrap();
+    mine(&mut [&mut a, &mut b], 0);
+    assert!(b.ledger.pool.is_empty(), "nicht bestätigt");
+}
+
+/// Im Ordner liegt nur, was 0.7.3 schrieb. Bis zum ersten Passwort geht alles weiter wie bisher.
+#[test]
+fn an_old_wallet_gets_its_long_addresses_with_the_first_password() {
+    let (mut a, mut b) = (User::new("old-a"), User::new("old-b"));
+    let old = a.dir.join("wallet.addresses");
+    meanwhile(&mut a, |dir| std::fs::remove_file(dir.join("wallet.addresses-v3")).unwrap());
+    let genuine = std::fs::read(&old).unwrap();
+    (0..8).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    let own = a.address();
+    b.address();
+    assert!(!has_long(&a) && a.total() > 0 && a.run("address long 11").is_err());
+    assert!(a.run("change").is_ok(), "auch der Stand wird gespeichert");
+    assert_eq!(a.address(), own);
+    let words = a.words.clone();
+    assert!(a.ledger.wallet().unwrap().matches(&words).unwrap());
+
+    // Verändert: Daraus entsteht nichts.
+    let raw = |t: &str| hex::encode(address_of(t).to_bytes());
+    let thief = raw(&b.address());
+    meanwhile(&mut a, |_| {
+        let text = String::from_utf8(genuine.clone()).unwrap();
+        std::fs::write(&old, text.replace(&raw(&own), &thief)).unwrap();
+    });
+    assert!(a.secret("shared-key").unwrap_err().contains("ACHTUNG"));
+    assert!(!has_long(&a));
+    meanwhile(&mut a, |_| std::fs::write(&old, &genuine).unwrap());
+
+    // Schreibt die Node sie gerade nicht, zahlt es sich trotzdem.
+    let to = b.address();
+    let refused = |line: &str, reply| if line.starts_with("stock-more") { Err("Platte voll".into()) } else { reply };
+    let line = format!("send {to} 1 {}", hex::encode(PASSWORD));
+    a.sign(&line, refused).unwrap().unwrap();
+    mine(&mut [&mut a, &mut b], 0);
+    a.secret(&format!("send {to} 1")).unwrap();
+    assert!(has_long(&a));
+    mine(&mut [&mut a, &mut b], 0);
+    let to = long(&mut a);
+    let before = a.total();
+    b.secret(&format!("send {to} 1")).unwrap();
+    let tx = b.sent();
+    a.ledger.add_tx(tx).unwrap();
+    // `a` bekommt dafür auch die Belohnung und die Gebühr.
+    mine(&mut [&mut b, &mut a], 0);
+    assert_eq!(a.total() - before, 100_000_000);
+}
+
+/// Zurück auf 0.7.3 und wieder vor. Die kennt nur `wallet.addresses` und sucht keine langen Adressen.
+#[test]
+fn going_back_to_the_old_version_loses_nothing() {
+    let (mut a, mut b) = (User::new("back-a"), User::new("back-b"));
+    (0..10).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    b.address();
+    let (short, far) = (b.address(), long(&mut b));
+    // Was 0.7.3 vorfindet, ist genau ihre eigene Form.
+    let old = std::fs::read_to_string(b.dir.join("wallet.addresses")).unwrap();
+    assert!(old.starts_with("marbles-addresses-v2\n1 2 ") && old.lines().skip(2).all(|l| l.len() == 66));
+
+    // Inzwischen kommt Geld auf die lange, und 0.7.3 gibt die Nummern bis 40 heraus.
+    let chain: Vec<_> = [&far, &short].map(|to| {
+        a.secret(&format!("send {to} 2")).unwrap();
+        mine(&mut [&mut a], 0)
+    }).into();
+    meanwhile(&mut b, |dir| {
+        let mut lines: Vec<_> = old.lines().map(String::from).collect();
+        let tail = lines[1].splitn(3, ' ').nth(2).unwrap().to_string();
+        lines[1] = format!("39 40 {tail}");
+        std::fs::write(dir.join("wallet.addresses"), lines.join("\n") + "\n").unwrap();
+    });
+    chain.into_iter().for_each(|block| _ = b.ledger.accept(block).unwrap());
+    assert_eq!(b.total(), 400_000_000);
+    let wallet = b.ledger.wallet().unwrap().unlock(PASSWORD).unwrap();
+    assert_eq!(address_of(&b.address()), wallet.address_at(Own::short(40)), "keine zweimal");
+    let to = a.address();
+    b.secret(&format!("send {to} 3.9")).unwrap();
+    assert_eq!(b.sent().inputs.len(), 2);
+}
+
+/// Mit 0.7.3 kam eine andere Wallet in den Ordner. Der neue Vorrat gehört noch zur vorigen.
+#[test]
+fn a_stock_from_another_wallet_is_set_aside() {
+    let (mut a, b) = (User::new("mix-a"), User::new("mix-b"));
+    let own = a.address();
+    let before = std::fs::read(a.dir.join("wallet.addresses-v3")).unwrap();
+    meanwhile(&mut a, |dir| {
+        for name in ["wallet.txt", "wallet.addresses"] {
+            std::fs::copy(b.dir.join(name), dir.join(name)).unwrap();
+        }
+    });
+    a.words = b.words.clone();
+    assert!(a.address() != own && !has_long(&a));
+    let aside = a.dir.join("wallet.addresses-v3.alt1");
+    assert!(!aside.exists());
+    a.secret("shared-key").unwrap();
+    assert!(has_long(&a) && std::fs::read(&aside).unwrap() == before);
+    let words = a.words.clone();
+    assert!(a.ledger.wallet().unwrap().matches(&words).unwrap());
+    // Ein beschädigter Vorrat kommt auch nur zur Seite.
+    meanwhile(&mut a, |dir| {
+        for name in ["wallet.addresses", "wallet.addresses-v3"] {
+            std::fs::write(dir.join(name), "kaputt").unwrap();
+        }
+    });
+    assert!(a.run("address").unwrap_err().contains("wallet-refill"));
+    a.secret("wallet-refill").unwrap();
+    assert!(has_long(&a) && a.dir.join("wallet.addresses-v3.alt2").exists());
+    assert!(std::fs::read(a.dir.join("wallet.addresses")).unwrap().starts_with(b"marbles-addresses-v2"));
+}
+
+/// Nur die neue Datei ist beschädigt: Mit der alten geht es weiter, bis jemand das Passwort eingibt.
+#[test]
+fn a_broken_new_stock_does_not_stop_the_wallet() {
+    let (mut a, mut b) = (User::new("broken-a"), User::new("broken-b"));
+    (0..10).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    let wallet = b.ledger.wallet().unwrap().unlock(PASSWORD).unwrap();
+    let was = b.address();
+    meanwhile(&mut b, |dir| std::fs::write(dir.join("wallet.addresses-v3"), "kaputt").unwrap());
+    assert!(!has_long(&b) && b.address() == was);
+    for own in [Own::short(3), Own::long(7)] {
+        let to = wallet.address_at(own).encode("rmarble");
+        a.secret(&format!("send {to} 2")).unwrap();
+        mine(&mut [&mut a, &mut b], 0);
+    }
+    assert_eq!(b.total(), 200_000_000, "die lange kennt sie gerade nicht");
+    b.secret("shared-key").unwrap();
+    assert!(has_long(&b));
+    assert_eq!(std::fs::read_to_string(b.dir.join("wallet.addresses-v3.alt1")).unwrap(), "kaputt");
+    assert_eq!(b.total(), 400_000_000);
+    let next = b.run("address new").unwrap();
+    assert_eq!(address_of(&next), wallet.address_at(Own::short(8)), "keine zweimal");
+}
+
+/// 0.7.3 hat seinen Vorrat aufgefüllt und ist weiter, als die neue Datei reicht.
+#[test]
+fn numbers_beyond_the_new_stock_are_not_given_out_twice() {
+    let mut a = User::new("beyond");
+    a.address();
+    let wallet = a.ledger.wallet().unwrap().unlock(PASSWORD).unwrap();
+    let rows = wallet.rows(0..2000);
+    meanwhile(&mut a, |dir| {
+        let path = dir.join("wallet.addresses");
+        let old = std::fs::read_to_string(&path).unwrap();
+        let state: Vec<_> = old.lines().nth(1).unwrap().split(' ').collect();
+        let mut text = format!("marbles-addresses-v2\n1399 1400 {} {} {}\n", state[2], state[3], wallet.seal_old(&rows));
+        rows.iter().for_each(|r| text += &(hex::encode(r.short.to_bytes()) + "\n"));
+        std::fs::write(path, text).unwrap();
+    });
+    a.secret("shared-key").unwrap();
+    assert_eq!(address_of(&a.address()), wallet.address_at(Own::short(1400)));
+}
+
+#[test]
+fn a_changed_long_contact_is_noticed() {
+    let (mut a, mut b) = (User::new("lcon-a"), User::new("lcon-b"));
+    (0..12).for_each(|_| drop(mine(&mut [&mut a, &mut b], 0)));
+    let to = long(&mut b);
+    let mut moved = Recipient::decode(&to, "rmarble").unwrap();
+    moved.mailbox = marbles::mailbox::Reach::new(moved.mailbox.unwrap().secret, vec![[0x22; 32]]);
+    let moved = moved.encode("rmarble");
+    a.run(&format!("contact-add {to} Max")).unwrap();
+    assert_eq!(a.run("contact max").unwrap(), to);
+    assert!(a.run("view").unwrap().contains(&format!("unpaid {to}")));
+    assert!(a.secret(&format!("send {to} 1")).unwrap().contains("erste Zahlung an Max"));
+    assert!(!a.secret(&format!("send {to} 1")).unwrap().contains("erste Zahlung"));
+    assert!(a.secret(&format!("send {moved} 1")).unwrap_err().contains("lange Adresse von Max"));
+    a.run("contact-remove Max").unwrap();
+    a.run(&format!("contact-add {moved} Max")).unwrap();
+    assert!(a.secret(&format!("send {moved} 1")).unwrap().contains("erste Zahlung an Max"));
 }

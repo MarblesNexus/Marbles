@@ -1,5 +1,6 @@
 //! Angriffe auf die Konsensregeln. Nutzt billigen Test-PoW statt RandomX.
 
+use marbles::book::MINING;
 use marbles::chain::{Accepted, Chain, Checked, Error, When, check_tx};
 use marbles::conditions::{Condition, KeyId, address_of, unlock};
 use marbles::crypto::{Address, Hash, KeyPair, sha256};
@@ -687,7 +688,7 @@ fn full_waiting_list_prefers_better_payers() {
     let mut pool = Mempool::with_limit(3 * size + size / 2);
     let ids: Vec<_> = offers[..3].iter().map(|tx| pool.add(&c, tx.clone()).unwrap()).collect();
     assert_eq!(pool.add(&c, offers[3].clone()), Err(Error::Full), "zahlt nicht mehr als die anderen");
-    let better = people[4].speed_up(&c, &offers[4], &[0], 1, 10_000).unwrap();
+    let better = people[4].speed_up(&c, &offers[4], &[MINING], 1, 10_000).unwrap();
     let better = pool.add(&c, better).unwrap();
     let gone: Vec<_> = (0..3).filter(|i| pool.get(&ids[*i]).is_none()).collect();
     assert!(gone.len() == 1 && pool.get(&better).is_some());
@@ -741,7 +742,7 @@ fn a_crowd_raises_the_fee_and_leaves_again() {
     let rate = pool.rate();
     assert!((CALM * 5 / 4..CALM * 13 / 10).contains(&rate), "{rate}");
 
-    let hurry = |rate| b.pay_from(Key::Everyday, &Bidding(&c, rate), &Mempool::default(), [(0, b.address())], 0, a.address(), COIN / 2).unwrap();
+    let hurry = |rate| b.pay_from(Key::Everyday, &Bidding(&c, rate), &Mempool::default(), [(MINING, b.address())], MINING, a.address(), COIN / 2).unwrap();
     let urgent = pool.add(&c, hurry(rate)).unwrap();
     let (chosen, fees) = pool.select();
     assert!(chosen.len() < 200 && chosen[0].txid() == urgent, "{}", chosen.len());
@@ -1416,7 +1417,7 @@ fn signature_is_bound_to_the_chosen_condition() {
 fn backup_key_can_rescue_coins() {
     let (mut c, a, b) = funded();
     let normal = pay(&c, &a, &b, 7);
-    let rescue = a.pay_from(Key::Backup, &c, &Mempool::default(), [(0, a.address())], 0, b.address(), 7 * COIN).unwrap();
+    let rescue = a.pay_from(Key::Backup, &c, &Mempool::default(), [(MINING, a.address())], MINING, b.address(), 7 * COIN).unwrap();
     // Zwei Inputs derselben Adresse, eine Freigabe.
     assert_eq!((normal.inputs.len(), normal.unlocks.len()), (2, 1));
     println!("Zahlung: {} Bytes, Notfall: {} Bytes", normal.encode().len(), rescue.encode().len());

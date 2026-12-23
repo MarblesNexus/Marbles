@@ -357,14 +357,15 @@ pub type Stowed = Option<Hash>;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Own;
     use crate::channel::{Channel, Opening};
     use crate::params::COIN;
     use crate::types::OutPoint;
 
     fn entry(params: &Params, wallet: &Wallet, n: u8) -> Entry {
         let peer = Target::parse(&format!("{}.onion:17557", "a".repeat(56)), 1).unwrap();
-        let mut e = Entry { met: true, print: Some([9; 32]), ..Entry::new([n; 32], [n + 100; 32], wallet.address_at(1), Some(peer), 77) };
-        let cards = [e.opening(wallet).card(), Opening::new(&[n; 32], wallet.address_at(2)).card()];
+        let mut e = Entry { met: true, print: Some([9; 32]), ..Entry::new([n; 32], [n + 100; 32], wallet.address_at(Own::short(1)), Some(peer), 77) };
+        let cards = [e.opening(wallet).card(), Opening::new(&[n; 32], wallet.address_at(Own::short(2))).card()];
         let at = OutPoint { txid: Hash([n; 32]), index: 1 };
         e.channel = Some(Channel::new(params, 24, e.opening(wallet), 0, cards, COIN, at).unwrap().0);
         e

@@ -60,6 +60,8 @@ final class Store {
         var isAuto = false
         init(isDown: Bool, units: UInt64, isAuto: Bool = false) { (self.isDown, amount, self.isAuto) = (isDown, Money.text(units), isAuto) }
     }
+    /// Zeigt unter „Empfangen“ die kurze Adresse statt der für sofort.
+    var wantsShort = false
     private var hasAsked = false
     /// Zählt neue eigene Blöcke, damit eine goldene Murmel fällt.
     var rewards = 0
@@ -217,7 +219,7 @@ final class Store {
         let new = Note(text: text, good: good)
         note = new
         Task {
-            try? await Task.sleep(for: .seconds(5))
+            try? await Task.sleep(for: .seconds(4 + text.count / 20))
             if note == new { note = nil }
         }
     }
@@ -234,20 +236,36 @@ final class Store {
     }
 
     /// Prüft Empfänger und Betrag. Bei einer Rechnung steht der Betrag schon fest.
-    func check(_ to: String, _ amount: String) async throws -> (bill: Bill?, units: UInt64, way: Way) {
+    /// `faster`: Mit einer Rechnung ginge es sofort. `target`: alles zu einer Adresse.
+    func check(_ to: String, _ amount: String) async throws -> (bill: Bill?, units: UInt64, way: Way, faster: Bool, target: Target?) {
         if Bill.fits(to) {
             guard let bill = Bill(code: to, answer: try await core.call("check-pay \(to)")) else { throw CoreError(text: tr("Betrag nicht lesbar")) }
-            return (bill, bill.units, bill.way)
+            return (bill, bill.units, bill.way, false, nil)
         }
         let units = UInt64(try await core.call("parse-amount \(amount)")) ?? 0
-        let words = try await core.call("check-pay \(to) \(Money.plain(units))").split(separator: " ")
-        return (nil, units, Way(words.last ?? ""))
+        guard let target = Target(address: to, answer: try await core.call("check-pay \(to) \(Money.plain(units))")) else { throw CoreError(text: tr("Betrag nicht lesbar")) }
+        return (nil, target.units, target.way, target.isFaster, target)
     }
 
-    /// Hinweis zu Marble Run gelesen.
+    /// Hinweis zu Marble Run gelesen, oder: jetzt nicht aufladen.
     func noted() async {
+        let line = view.run.note?.name == "offer" ? "instant-later" : "instant-noted"
         view.run.note = nil
-        await attempt("instant-noted")
+        await attempt(line)
+        await refresh()
+    }
+
+    /// Eine zurückgekommene Zahlung nicht mehr senden, oder: gelesen, dass sie ungeklärt ist.
+    func drop(_ order: Order) async {
+        view.orders.removeAll { $0.id == order.id }
+        await attempt("order-drop \(order.id)")
+        await refresh()
+    }
+
+    /// Soll Geld an die eigene Adresse sofort ankommen?
+    func reach(_ on: Bool) async {
+        view.reach = on
+        await attempt("instant-receive \(on ? "on" : "off")")
         await refresh()
     }
 
@@ -283,6 +301,20 @@ final class Store {
     func paid(_ answer: String) {
         (recipient, tab) = ("", .overview)
         say((answer == "paid" ? Phrase.paid : answer == "waits" ? .held : .sent).text)
+    }
+
+    /// Was nach dem Senden an eine Adresse dasteht. Wie `words::sent` im Kern.
+    func sent(_ answer: String) {
+        if answer.hasPrefix("vault "), let fee = UInt64(answer.dropFirst(6)) { return say(Phrase.moved.text(Money.text(fee))) }
+        let (phrase, good): (Phrase, Bool) = switch answer {
+        case "paid": (.paid, true)
+        case "waits": (.still, false)
+        case "back": (.notSent, false)
+        case "unclear": (.aboutUnclear, false)
+        case "unknown": (.unknown, false)
+        default: (.sent, true)
+        }
+        say(phrase.text, good: good)
     }
 
     func mine(_ threads: Int) async {

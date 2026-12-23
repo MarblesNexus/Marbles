@@ -11,6 +11,7 @@ use super::pocket::SPARE;
 use super::{Run, now, random};
 use crate::contacts::replace;
 use crate::crypto::{Address, tagged_hash};
+use crate::mailbox::Recipient;
 use crate::ledger::format_amount;
 use crate::miner::Mode;
 use crate::params::{COIN, Params};
@@ -204,7 +205,7 @@ fn read_list(text: &str, params: &Params) -> Result<Vec<Address>, String> {
     }
     let mut list = vec![];
     for word in words {
-        let address = Address::decode(word, params.address_prefix).ok_or("Das ist keine gültige Adresse für dieses Netz. Kopiere sie in deiner App unter „Empfangen“")?;
+        let address = Recipient::decode(word, params.address_prefix).map(|to| to.address).ok_or("Das ist keine gültige Adresse für dieses Netz. Kopiere sie in deiner App unter „Empfangen“")?;
         if !list.contains(&address) {
             list.push(address);
         }
@@ -358,11 +359,12 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::book::Own;
     use crate::wallet::Wallet;
 
     fn addresses(n: u32) -> Vec<Address> {
         let wallet = Wallet::from_seed(&[7; 32]);
-        (0..n).map(|i| wallet.address_at(i)).collect()
+        (0..n).map(|i| wallet.address_at(Own::short(i))).collect()
     }
 
     #[test]

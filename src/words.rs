@@ -189,7 +189,38 @@ pub fn run_note(name: &str, inside: u64) -> Option<(u64, String)> {
         "manual" => (inside, format!("Neu: Du bestimmst, was in Marble Run liegt. Deine {amount} Marbles bleiben dort. Von selbst nachgeladen wird nicht mehr.")),
         "much" => (inside.saturating_sub(FINE), format!("In Marble Run liegen {amount} Marbles. Größere Beträge sind im Tresor besser aufgehoben: Dort genügen immer deine 24 Wörter.")),
         "away" => (inside, format!("Marble Run ist seit Tagen nicht erreichbar. Deine {amount} Marbles gehören weiter dir. Willst du sie zurück in den Tresor holen? Das dauert etwa 3 Tage, bei vollem Netz länger.")),
+        "copy" => (0, "Diese Wallet stammt aus einer älteren Kopie oder aus den 24 Wörtern. Zahlungen seitdem fehlen im Verlauf.".into()),
         "failed" => (0, "Das ging gerade nicht, Marble Run antwortet nicht. Dein Geld liegt, wo es vorher lag. Versuch es später noch einmal.".into()),
+        _ => return None,
+    })
+}
+
+/// Die Frage beim ersten Geld, ob ein Teil davon in Marble Run soll.
+pub fn offer(units: u64) -> String {
+    format!("Für Sofortzahlungen aufladen? Mit {} Marbles in Marble Run bezahlst und empfängst du in Sekunden. Das Aufladen dauert etwa 10 Minuten und kostet weniger als 0,001 Marbles Netzgebühr.", number(units, Lang::De))
+}
+
+/// Eine Zahlung an eine Adresse, die der Empfänger noch nicht angenommen hat. Nach so vielen Tagen ist das Geld sicher zurück.
+pub fn locked(days: u64) -> String {
+    match days {
+        ..=1 => "noch unterwegs ✓ · Spätestens morgen ist das Geld zurück".into(),
+        n => format!("noch unterwegs ✓ · Spätestens in {n} Tagen ist das Geld zurück"),
+    }
+}
+
+/// Mehrere kleine Eingänge eines Tages in einer Zeile.
+pub fn several(count: &str) -> String {
+    format!("gehört dir ✓✓ · {count} kleine Zahlungen an diesem Tag")
+}
+
+/// Eine Zahlung an eine Adresse, bei der der Nutzer etwas entscheiden kann. `state` wie in `Run::show_sends`, `to`: Name oder
+/// gekürzte Adresse.
+pub fn order(state: &str, units: u64, to: &str) -> Option<String> {
+    let amount = number(units, Lang::De);
+    Some(match state {
+        "back" => format!("{amount} Marbles an {to} wurden nicht gesendet. Das Geld gehört weiter dir."),
+        "stuck" => format!("{amount} Marbles an {to} hängen fest, denn ein Teil des Geldes dafür fehlt gerade in der Blockchain. Sende sie nur hier noch einmal, dann kommen sie sicher nur einmal an."),
+        "unclear" => format!("Ob {amount} Marbles an {to} ankamen, ist unklar. Frag nach, bevor du noch einmal zahlst."),
         _ => return None,
     })
 }
@@ -336,7 +367,9 @@ pub fn confirmations(height: u64, tip: u64) -> u64 {
 pub fn about(kind: &str, waiting: bool, txid: &str, level: Level) -> &'static str {
     match kind {
         _ if txid.starts_with("quick-") => ABOUT_INSTANT,
-        _ if is_held(txid) => ABOUT_HELD,
+        _ if txid.starts_with("held-") => ABOUT_HELD,
+        _ if txid.starts_with("lock-") => if level == Level::Warn { ABOUT_LEAVING } else { ABOUT_LOCKED },
+        _ if txid.starts_with("lost-") => ABOUT_UNCLEAR,
         "in" if waiting => ABOUT_ARRIVING,
         _ if waiting => ABOUT_LEAVING,
         "self" => ABOUT_OWN,
@@ -356,14 +389,45 @@ pub fn paid(answer: &str) -> &'static str {
     }
 }
 
+/// Was nach dem Senden an eine Adresse dasteht, und ob das gut ist. `answer` wie von `send-now`, `send` oder `order-send`.
+/// Swift wählt genauso aus, siehe `Store.sent`.
+pub fn sent(answer: &str) -> (String, bool) {
+    if let Some(fee) = answer.strip_prefix("vault ").and_then(|fee| fee.parse().ok()) {
+        return (fill(MOVED, &[&money(fee)]), true);
+    }
+    let (text, good) = match answer {
+        "paid" => (PAID, true),
+        "waits" => (STILL, false),
+        "back" => (NOT_SENT, false),
+        "unclear" => (ABOUT_UNCLEAR, false),
+        "unknown" => (UNKNOWN, false),
+        _ => (SENT, true),
+    };
+    (tr(text).into(), good)
+}
+
+/// Worauf eine Zahlung ohne Block wartet.
+pub fn waits_for(txid: &str) -> &'static str {
+    match () {
+        () if txid.starts_with("held-") => mark("wartet auf den Empfänger"),
+        () if txid.starts_with("lock-") => mark("noch nicht angekommen"),
+        () => mark("wartet auf den nächsten Block"),
+    }
+}
+
+/// Ging sie über Marble Run?
+pub fn is_quick(txid: &str) -> bool {
+    ["quick-", "lost-"].iter().any(|kind| txid.starts_with(kind))
+}
+
 /// Lässt sich eine wartende Zahlung beschleunigen? Nicht, wenn sie auf den Empfänger wartet.
 pub fn can_speed_up(kind: &str, waiting: bool, txid: &str) -> bool {
     waiting && kind != "in" && !is_held(txid)
 }
 
-/// Hebt ein Vermittler die Zahlung auf, bis der Empfänger da ist?
+/// Liegt die Zahlung bei einem Vermittler oder ist sie sonst in keinem Block zu erwarten?
 pub fn is_held(txid: &str) -> bool {
-    txid.starts_with("held-")
+    ["held-", "lock-"].iter().any(|kind| txid.starts_with(kind))
 }
 
 macro_rules! texts {
@@ -417,6 +481,22 @@ texts! {
     NOT_INSTANT = "Sofort ging es nicht, es ist nichts bezahlt. Mit Passwort kommt die Zahlung in etwa einer Minute an.";
     BY_BLOCK = "Kommt aus dem Tresor, mit dem nächsten Block, meist in etwa einer Minute. Dazu kommt eine kleine Netzgebühr.";
     BY_BLOCK_FEE = "Kommt aus dem Tresor, mit dem nächsten Block, meist in etwa einer Minute. Netzgebühr: {} Marbles.";
+    OR_VAULT = "Ist der Empfänger gerade nicht erreichbar, kommt das Geld aus dem Tresor, in etwa einer Minute. Netzgebühr dann höchstens {} Marbles.";
+    OR_VAULT_ANY = "Ist der Empfänger gerade nicht erreichbar, kommt das Geld aus dem Tresor, in etwa einer Minute. Dazu kommt dann eine kleine Netzgebühr.";
+    OR_NOTHING = "Ist der Empfänger gerade nicht erreichbar, wird nichts gesendet.";
+    AGAIN = "An diese Adresse ist noch eine Zahlung offen. Das hier wäre eine zweite.";
+    MOVED = "Sofort ging es gerade nicht. Das Geld kommt jetzt aus dem Tresor, in etwa einer Minute. Netzgebühr: {} Marbles.";
+    STILL = "Noch unterwegs. Das Geld kommt an oder zurück, bitte nicht noch einmal senden.";
+    NOT_SENT = "Nicht gesendet, das Geld ist zurück. Auf der Übersicht kannst du es aus dem Tresor senden.";
+    RESEND = "Kommt aus dem Tresor, mit dem nächsten Block, meist in etwa einer Minute. Netzgebühr höchstens {} Marbles. Es kommt sicher nur einmal an.";
+    UNKNOWN = "Die Zahlung ist noch unterwegs. Bitte nicht noch einmal senden, der Verlauf zeigt, ob sie ankam";
+    FEE_NOW = "Aus dem Tresor kostet das gerade {} Marbles Netzgebühr. Noch ist nichts gesendet. Passt das, dann bestätige noch einmal.";
+    RECEIVE_NOW = "An diese Adresse kommen bis {} Marbles in Sekunden an, solange Marbles offen ist. Größere Beträge kommen in etwa einer Minute in den Tresor.";
+    RECEIVE_SHORT = "Diese kurze Adresse versteht auch, wer noch eine ältere Version hat. Geld kommt hier in etwa einer Minute im Tresor an.";
+    RECEIVE_SWITCH = "Der Vermittler, der die Zahlungen weiterreicht, sieht, dass mehrere an dieselbe Adresse gehen. Gib deshalb jedem Kontakt eine eigene. Veröffentlichst du eine, kann er sie dir zuordnen.";
+    ABOUT_LOCKED = "Der Empfänger hat das Geld noch nicht angenommen. Es kommt an oder zurück, verloren geht es nicht. Sende nicht noch einmal.";
+    ABOUT_UNCLEAR = "Marbles weiß nicht, ob diese Zahlung ankam. Frag den Empfänger, bevor du noch einmal zahlst.";
+    ASK_BILL = "Schneller geht es mit einer Rechnung: Hat auch der Empfänger Marble Run aufgeladen, trägt er den Betrag unter „Empfangen“ ein und schickt dir den Code.";
     BUSY = "Gerade ist viel los. Damit deine Zahlung trotzdem bald ankommt, ist die Netzgebühr höher als sonst: {} Marbles.";
     UPDATING = "Wird geladen und geprüft. Danach startet Marbles neu.";
     PAID = "Bezahlt! Das Geld ist schon angekommen";

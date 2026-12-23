@@ -361,6 +361,67 @@ fn view_warns_after_a_rewrite() {
 }
 
 /// Wörter, die nur in der deutschen Spalte vorkommen, dürfen im Englischen nirgends stehen.
+/// Sofort an eine Adresse: Was ohne Passwort scheiterte, bleibt derselbe Befehl, sonst wären es zwei Zahlungen.
+#[test]
+fn an_address_is_paid_from_the_terminal() {
+    let mut a = start("now");
+    a.set_up();
+    a.app.note = None;
+    let quick = "instant ready 1200000000 0 0 900000000 100000000\nrun 24230000000 1200000000 0 up 0 0 0 - 1300000000\nsays x";
+    let base = format!("chain 9 900\nbalance 24230000000 0 0\nreceive lang\nshort kurz\nreach on\npeers 1\n{quick}");
+    a.app.view = View::parse(&format!("{base}\norder id1 back Zurück.\norder id2 unclear Unklar.\nnote offer 5 Aufladen?"));
+    for text in ["Zurück.", "aus dem Tresor senden", "verwerfen", "Aufladen?", "nicht jetzt"] {
+        a.shows(text);
+    }
+    // Der Vermittler läuft hier nicht, also gibt es keine Auskunft, und ohne sie fragt nichts nach dem Passwort.
+    a.app.key(KeyCode::Char('t').into());
+    assert!(a.app.prompt.is_none());
+    a.app.note = None;
+    a.app.prompt = Some((Prompt::Order("id1".into(), 40_000), Field::secret()));
+    for text in ["Netzgebühr höchstens 0,0004", "Es kommt sicher nur einmal an"] {
+        a.shows(text);
+    }
+    a.app.prompt = None;
+    a.app.view = View::parse(&base);
+    a.app.tab = Tab::Receive;
+    for text in ["lang", "bis 9,00 Marbles", "Geld sofort empfangen", "Gib deshalb jedem Kontakt"] {
+        a.shows(text);
+    }
+    a.app.key(KeyCode::Char('k').into());
+    assert_eq!(a.app.shown_address(), "kurz");
+    a.shows("ältere Version");
+    a.shows("Sofort-Adresse");
+
+    let form = &mut a.app.form;
+    form.fields[0].insert("adr");
+    form.amount = 50_000_000;
+    form.read("address 50000000 25000 tag:cc vault:chain:700 again");
+    (form.step, form.focus) = (SendStep::Confirm, 2);
+    assert!(form.is_free(100_000_000) && !form.is_free(10_000_000));
+    assert_eq!(form.line(), "send-now cc adr 0.50000000 again 700");
+    a.app.tab = Tab::Send;
+    for text in ["Kommt sofort an", "Netzgebühr dann höchstens", "eine zweite", "gleich aus dem Tresor"] {
+        a.shows(text);
+    }
+    a.app.form.tried = true;
+    a.app.sent(Ok("password".into()));
+    assert_eq!(a.app.form.line(), "send-now cc adr 0.50000000 again 700");
+    a.app.sent(Ok("fee 900".into()));
+    for text in ["0,000009 Marbles Netzgebühr", "bestätige noch einmal"] {
+        a.shows(text);
+    }
+    assert_eq!(a.app.form.line(), "send-now cc adr 0.50000000 again 900");
+    a.app.key(KeyCode::F(3).into());
+    assert!(a.app.form.is_instant() && !a.app.form.is_free(100_000_000), "danach gibt es keinen zweiten Weg");
+    a.app.form.read("address 50000000 25000 vault:chain:700");
+    a.app.key(KeyCode::F(3).into());
+    assert_eq!(a.app.form.line(), "send adr 0.50000000");
+    a.app.form.read("address 50000000 25000");
+    a.shows("wird nichts gesendet");
+    a.app.sent(Ok("vault 700".into()));
+    a.shows("Das Geld kommt jetzt aus dem Tresor");
+}
+
 #[test]
 fn nothing_german_is_left_in_the_english_interface() {
     use crate::words::{Lang, TABLE};

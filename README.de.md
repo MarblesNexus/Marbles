@@ -252,6 +252,8 @@ behoben werden können.
 | `src/store.rs`, `src/state.rs` | Blockdatei und daraus berechneter Stand auf der Platte |
 | `src/wallet.rs`, `src/book.rs`, `src/shared.rs` | Wallet, Adressbuch, gemeinsame Konten |
 | `src/signer.rs`, `src/helper.rs` | Unterschreiben getrennt von der Node, Node als eigener Prozess |
+| `src/mailbox.rs` | Lange Adressen mit Postfach, noch ohne Funktion in den Apps |
+| `src/instant/direct.rs`, `src/instant/cards.rs` | Sofort an eine solche Adresse zahlen, bisher nur im Terminal |
 | `src/passwords.rs`, `src/contacts.rs` | Welche Passwörter taugen, Kontakte und ihr Siegel |
 | `src/release.rs`, `src/update.rs` | Hinweis auf eine neue Version, Aktualisieren auf Knopfdruck |
 | `src/net.rs`, `src/node.rs` | Nachrichten, Verbindungen, Abgleich, Steuerung |

@@ -1,7 +1,7 @@
 //! Zeichnet alle Schirme mit erfundenen Daten in Bilddateien: `--preview ORDNER`. So lässt
 //! sich das Aussehen prüfen, ohne eine echte Wallet zu öffnen. Mit `--lang en` auf Englisch.
 
-use crate::core::{Core, Snapshot, Way, now};
+use crate::core::{Core, Snapshot, Target, Way, now};
 use crate::window::{Move, Sheet, Stage, Tab, Window};
 use marbles_app::words;
 use eframe::egui::{ColorImage, Context, Event, Modifiers, PointerButton, RawInput, Theme, Ui, pos2};
@@ -17,8 +17,8 @@ pub struct Preview {
     at: (usize, usize),
 }
 
-const NAMES: [&str; 24] =
-    ["welcome", "password", "restore", "check", "send-full", "words", "overview", "receive", "send", "contacts", "mining", "sheet", "run-empty", "run-ready", "run-moving", "run-load", "run-unload", "run-note", "run-locked", "bill", "pay", "website", "payment", "tor"];
+const NAMES: [&str; 29] =
+    ["welcome", "password", "restore", "check", "send-full", "words", "overview", "receive", "send", "contacts", "mining", "sheet", "run-empty", "run-ready", "run-moving", "run-load", "run-unload", "run-note", "run-locked", "bill", "pay", "website", "payment", "tor", "now", "short", "offer", "order", "lost"];
 
 impl Preview {
     pub fn new(ctx: &Context, folder: PathBuf) -> Self {
@@ -72,15 +72,21 @@ impl eframe::App for Preview {
             _ => Stage::Wallet,
         };
         w.tab = match name {
-            "receive" | "bill" => Tab::Receive,
-            "send" | "send-full" | "sheet" | "pay" => Tab::Send,
+            "receive" | "bill" | "short" => Tab::Receive,
+            "send" | "send-full" | "sheet" | "pay" | "now" => Tab::Send,
             "contacts" => Tab::Contacts,
             "mining" => Tab::Mining,
             _ => Tab::Overview,
         };
         if name == "sheet" {
-            w.sheet = Some(Sheet::payment(&w.view.address, 12_50000000, Way::Block, Some("Oma Erna".into()), None));
+            let to = Target { address: w.view.address.clone(), units: 12_50000000, way: Way::Fee(40000, false), vault: None, bill: true, again: false, tag: String::new() };
+            w.sheet = Some(Sheet::payment(&to, 0, Some("Oma Erna".into()), None));
         }
+        if name == "now" {
+            let to = Target { address: long(), units: 80000000, way: Way::Instant(40000), vault: Some(Way::Fee(40000, false)), bill: false, again: true, tag: "aa".into() };
+            w.sheet = Some(Sheet::payment(&to, 100000000, Some("Oma Erna".into()), None));
+        }
+        w.wants_short = name == "short";
         if matches!(name, "website" | "payment") && pass == 0 {
             w.view = showcase(name == "payment");
             w.contacts = vec![];
@@ -89,7 +95,7 @@ impl eframe::App for Preview {
         }
         let bill = format!("marbles-pay-{}", "3fa94c07".repeat(35));
         let state = match name {
-            "run-empty" => "off",
+            "run-empty" | "offer" => "off",
             "run-locked" => "locked",
             "run-moving" => "opening",
             "overview" | "tor" => "none",
@@ -97,7 +103,7 @@ impl eframe::App for Preview {
         };
         if pass == 0 {
             let (inside, moving) = match name {
-                "run-empty" | "run-locked" => (0, 0),
+                "run-empty" | "run-locked" | "offer" => (0, 0),
                 "run-moving" => (0, 9_50000000),
                 "website" | "payment" => (10_00000000, 0),
                 _ => (9_50000000, 0),
@@ -111,9 +117,18 @@ impl eframe::App for Preview {
             if let Some((units, about)) = words::run_note("manual", inside).filter(|_| name == "run-note") {
                 text += &format!("\nnote manual {units} {about}");
             }
+            match name {
+                "offer" => text += &format!("\nnote offer 1000000000 {}", words::offer(10_00000000)),
+                "order" => text += &["back", "stuck", "unclear"].map(|s| format!("\norder aa {s} {}", words::order(s, 15_00000000, "Oma Erna").unwrap_or_default())).concat(),
+                "receive" | "short" => text += &format!("\nreceive {}\nshort {}\nreach on", long(), w.view.address),
+                _ => {}
+            }
             let run = Snapshot::parse(&words::reply("view", Ok(text)).unwrap_or_default());
-            (w.view.instant, w.view.run) = (run.instant, run.run);
-            if name.starts_with("run-") {
+            (w.view.instant, w.view.run, w.view.orders, w.view.short, w.view.reach) = (run.instant, run.run, run.orders, run.short, run.reach);
+            if w.view.short.is_some() {
+                w.view.address = run.address;
+            }
+            if name.starts_with("run-") || matches!(name, "offer" | "order") {
                 w.view.hints.clear();
             }
             w.shift = match name {
@@ -183,6 +198,11 @@ fn showcase(fresh: bool) -> Snapshot {
     Snapshot::parse(&marbles_app::words::reply("view", Ok(text)).unwrap_or_default())
 }
 
+/// Eine Adresse, an der Geld sofort ankommt.
+fn long() -> String {
+    format!("tmarble101{}", "3fa94c07".repeat(21))
+}
+
 fn demo() -> Snapshot {
     let now = now();
     let address = format!("tmarble101{}a1b2c3d4", "3fa94c07".repeat(8));
@@ -195,6 +215,9 @@ fn demo() -> Snapshot {
         let (height, time) = (137 - i as u64, now - 60 * i - 20);
         if i == 0 {
             text += &format!("\nmined 58 34570693926 137 596046447 78 596046447 3840\nentry mined 137 {time} 34570693926 0 mined-58-1 {}", judge.mined(137, 58));
+        }
+        if i == 3 {
+            text += &format!("\nwait out 1500000000 500000 lock-aa info {}\nentry out {height} {time} 200000000 100000 lost-aa warn {}", words::locked(6), words::mark("ungeklärt, frag den Empfänger"));
         }
         text += &match i {
             7 => format!("\nentry out {height} {time} 1550000000 0 e7 {}", judge.standing("out", height)),

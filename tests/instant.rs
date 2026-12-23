@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::net::{SocketAddr, TcpListener};
 use redb::{ReadableDatabase, ReadableTable};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread::JoinHandle;
@@ -49,6 +49,32 @@ struct Home {
     listen: SocketAddr,
     /// Volle Blöcke: welche Fassungen einer Zahlung es schon gab, je erstem Guthaben.
     full: Option<Arc<Mutex<Versions>>>,
+    /// Ein Guthaben, das die Blockchain gerade nicht kennt.
+    gap: Option<Arc<Mutex<Gap>>>,
+}
+
+/// Verschwindet, sobald eine Zahlung es ausgeben will, und zwar eines, das kein Auftrag festhält.
+#[derive(Default)]
+struct Gap {
+    coin: Option<String>,
+    /// Die Zahlung, die es brauchte.
+    tx: String,
+}
+
+impl Gap {
+    fn point(at: &OutPoint) -> String {
+        hex::encode(at.txid.0) + &hex::encode(at.index.to_le_bytes())
+    }
+
+    fn blocks(&mut self, dir: &Path, raw: &str) -> bool {
+        let tx = Transaction::read(&mut Reader::new(&hex::decode(raw).unwrap())).unwrap();
+        if self.coin.is_none() {
+            let held = std::fs::read_to_string(dir.join("instant/pledged")).unwrap_or_default();
+            let free = |at: &String| !held.contains(at.as_str());
+            (self.coin, self.tx) = (tx.inputs.iter().map(Self::point).find(free), raw.into());
+        }
+        tx.inputs.iter().map(Self::point).any(|at| Some(at) == self.coin)
+    }
 }
 
 type Versions = HashMap<OutPoint, BTreeSet<u64>>;
@@ -80,7 +106,7 @@ impl Home {
             verbose: std::env::var_os("MARBLES_LAUT").is_some(),
         })
         .unwrap();
-        Home { dir, node: Some(node), light: None, listen: free_port(), full: None }
+        Home { dir, node: Some(node), light: None, listen: free_port(), full: None, gap: None }
     }
 
     fn phone(name: &str, peers: &[SocketAddr]) -> Self {
@@ -90,13 +116,22 @@ impl Home {
         WalletFile::create(&dir.join("wallet.txt"), PASSWORD).unwrap();
         let config = marbles::light::Config { params: Params::regtest(), dir: dir.clone(), links: Links::to(peers), tor: None, make_pow: || Box::new(TestPow) };
         let light = Light::open(config).unwrap();
-        Home { dir, node: None, light: Some(Arc::new(Mutex::new(light))), listen: free_port(), full: None }
+        Home { dir, node: None, light: Some(Arc::new(Mutex::new(light))), listen: free_port(), full: None, gap: None }
     }
 
     /// Der Weg zur Node, wie ihn die Apps einrichten.
     fn way(&self) -> impl Fn(&str) -> Result<String, String> + Send + use<> {
-        let (dir, light, full) = (self.dir.clone(), self.light.clone(), self.full.clone());
+        let (dir, light, full, gap) = (self.dir.clone(), self.light.clone(), self.full.clone(), self.gap.clone());
         move |line: &str| match &light {
+            _ if let Some(gap) = &gap => {
+                let mut gap = gap.lock().unwrap();
+                if line.strip_prefix("submit ").or(line.strip_prefix("insist ")).is_some_and(|raw| gap.blocks(&dir, raw)) {
+                    return Err("unbekanntes Guthaben".into());
+                }
+                let is_there = |l: &&str| gap.coin.as_ref().is_none_or(|coin| !l.starts_with(coin.as_str()));
+                let text = control::send(&dir, line).unwrap_or(Err("Node fehlt".into()))?;
+                Ok(text.lines().filter(is_there).collect::<Vec<_>>().join("\n"))
+            }
             _ if let (Some(full), Some(raw)) = (&full, line.strip_prefix("submit ").or(line.strip_prefix("insist "))) => {
                 let tx = Transaction::read(&mut Reader::new(&hex::decode(raw).unwrap())).unwrap();
                 let mut full = full.lock().unwrap();
@@ -320,6 +355,11 @@ fn line(name: &str) -> (Vec<Home>, Vec<Side>) {
 
 /// Ebenso mit so vielen Gastgebern in der Mitte.
 fn line_of(name: &str, hosts: usize) -> (Vec<Home>, Vec<Side>) {
+    line_through(name, hosts, |_, invite| invite)
+}
+
+/// Ebenso, aber die Einladungen gehen vorher durch `reroute`.
+fn line_through(name: &str, hosts: usize, reroute: impl Fn(usize, String) -> String) -> (Vec<Home>, Vec<Side>) {
     let mut homes = vec![Home::new(&format!("{name}-0"), &[])];
     for n in 1..hosts + 2 {
         homes.push(Home::new(&format!("{name}-{n}"), &[homes[0].addr()]));
@@ -333,8 +373,8 @@ fn line_of(name: &str, hosts: usize) -> (Vec<Home>, Vec<Side>) {
     let sides: Vec<_> = homes.iter().enumerate().map(|(n, h)| h.start_as((1..=hosts).contains(&n))).collect();
     for n in 0..=hosts {
         sides[n + 1].type_in("invite");
-        let invite = sides[n + 1].wait("Einladung");
-        sides[n].type_in(&format!("open {} 10", invite.lines().last().unwrap()));
+        let invite = reroute(n, sides[n + 1].wait("Einladung").lines().last().unwrap().into());
+        sides[n].type_in(&format!("open {invite} 10"));
         sides[n].wait("Einzahlung verschickt");
     }
     homes[0].ask("generate 1");
@@ -1016,9 +1056,12 @@ fn a_host_splits_its_money_by_itself() {
         }
         if hosting {
             assert!(coins() >= 5, "{}", coins());
-            // Das letzte Teilen ist vielleicht noch unterwegs. Je Block kostet es rund 0,0001 Marbles Gebühr, und wie
-            // viele Blöcke es bis hierher mitnimmt, hängt vom Rechner ab.
-            wait_until("fast alles: Teilen kostet fast nichts", || homes[0].has() + 200_000 > had);
+            // Je Block kostet das Teilen rund 0,0001 Marbles Gebühr, und wie viele Blöcke es bis hierher mitnimmt, hängt vom
+            // Rechner ab. Das Wechselgeld vom letzten Mal kommt erst mit dem nächsten Block zurück, zählt hier also mit.
+            let view = homes[0].ask("view");
+            let balance = view.lines().find_map(|l| l.strip_prefix("balance ")).unwrap();
+            let all: u64 = balance.split(' ').map(|n| n.parse::<u64>().unwrap()).sum();
+            assert!(all + 200_000 > had, "{balance}, vorher {had}");
         } else {
             assert_eq!((coins(), homes[0].has()), (1, had));
         }
@@ -1746,7 +1789,11 @@ fn a_large_payment_takes_everything() {
     let to = homes[0].ask("address");
     let (chain, all) = (homes[1].has(), owned(&desk));
     let check = |units: u64| desk.line(&format!("check-pay {to} {}.{:08}", units / 100_000_000, units % 100_000_000)).unwrap();
-    assert!(check(100_000_000).unwrap().starts_with("address 100000000 chain:"));
+    let small = check(100_000_000).unwrap();
+    assert!(small.starts_with("address 100000000 chain:") && small.ends_with(" bill"), "{small}");
+    // Samt Maut muss es in den Kanal passen.
+    let inside = quick(&desk).1;
+    assert!(!check(inside).unwrap().ends_with(" bill") && check(inside - inside / 1_000).unwrap().ends_with(" bill"));
     assert_eq!(check(chain).unwrap(), format!("address {chain} collect"), "für die Gebühr bliebe nichts");
     let units = chain + 100_000_000;
     assert_eq!(check(units).unwrap(), format!("address {units} collect"));
@@ -2372,6 +2419,144 @@ fn a_bill_is_paid_only_once() {
     drop(homes);
 }
 
+/// Eine alte Kopie des Ordners weiß nur, dass eine Zahlung unterwegs war. Fehlt sie im neuesten Stand, kam sie vielleicht an:
+/// Dann darf dieselbe Rechnung nicht noch einmal über die Kette hinausgehen.
+#[test]
+fn an_old_copy_does_not_pay_a_bill_again() {
+    old_copy("oldcopy", false);
+}
+
+/// Dasselbe, wenn der Kanal inzwischen geschlossen und ausgezahlt ist.
+#[test]
+fn an_old_copy_of_a_closed_channel_pays_nothing_again() {
+    old_copy("oldclosed", true);
+}
+
+fn old_copy(name: &str, closed: bool) {
+    let (homes, side, code, desk, b) = two_customers(name);
+    let password = hex::encode(PASSWORD);
+    let unlock = |desk: &Desk| desk.line(&format!("unlock {password}")).unwrap().unwrap();
+    let bill = b.bill(50_000_000).unwrap();
+    let had = number(&b, "balance");
+    drop(b);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(desk.line(&format!("pay {bill}")).unwrap().unwrap(), "waits");
+    desk.stop();
+    drop(desk);
+    let files = ["channels.db", "paid"].map(|name| homes[1].dir.join("instant").join(name));
+    let old = files.each_ref().map(|f| std::fs::read(f).unwrap());
+
+    // Der Empfänger kommt wieder, und der Zahlende sieht, dass es ankam.
+    let b = homes[2].serve();
+    wait_until("das Geld", || number(&b, "balance") == had + 50_000_000);
+    let desk = desk_of(&homes[1], &code);
+    unlock(&desk);
+    wait_until("der Verlauf", || desk.line("view").unwrap().unwrap().contains(" 50000000 0 quick-"));
+    if closed {
+        desk.line(&format!("instant-unload all {password}")).unwrap().unwrap();
+        mine_until(&homes, "die Auszahlung", || quick(&desk).0 == "off");
+    }
+    desk.stop();
+    drop(desk);
+    let left = homes[1].has();
+
+    files.iter().zip(&old).for_each(|(f, data)| std::fs::write(f, data).unwrap());
+    let _ = std::fs::remove_file(homes[1].dir.join("instant/off"));
+    let desk = desk_of(&homes[1], &code);
+    unlock(&desk);
+    let is_settled = || !desk.line("view").unwrap().unwrap().contains(" held-");
+    if closed {
+        mine_until(&homes, "das Ende des alten Kanals", is_settled);
+    } else {
+        wait_until("den neuesten Stand", || quick(&desk).0 == "ready" && is_settled());
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    stays_paid(&desk, &bill);
+    assert_eq!((number(&b, "balance"), homes[1].has()), (had + 50_000_000, left));
+    desk.stop();
+    drop((desk, b));
+    side.quit();
+}
+
+fn stays_paid(desk: &Desk, bill: &str) {
+    for line in [format!("check-pay {bill}"), format!("pay {bill}"), format!("pay {bill} {}", hex::encode(PASSWORD))] {
+        let answer = desk.line(&line).unwrap();
+        assert!(answer.as_ref().is_err_and(|why| why.contains("schon bezahlt")), "{line}: {answer:?}");
+    }
+}
+
+/// Dasselbe, aber den neuesten Stand bringt der Wächter. Der Vermittler kommt erst danach wieder.
+#[test]
+fn an_old_copy_does_not_pay_again_when_the_watcher_answers_first() {
+    let mut homes = vec![Home::new("oldwatch-host", &[])];
+    for name in ["guard", "a", "b"] {
+        homes.push(Home::new(&format!("oldwatch-{name}"), &[homes[0].addr()]));
+    }
+    for (n, blocks) in [(0, 20), (1, 20), (2, 4), (3, 4), (0, 6)] {
+        homes[n].ask(&format!("generate {blocks}"));
+        same_height(&homes);
+    }
+    let (host, guard) = (homes[0].start_as(true), homes[1].start_as(true));
+    let codes = [host_code(&host), host_code(&guard)];
+    let side = homes[2].start();
+    for code in &codes {
+        side.type_in(&format!("open {code} 3"));
+        side.wait("Einzahlung verschickt");
+        homes[0].ask("generate 1");
+        same_height(&homes);
+    }
+    let b = homes[3].serve();
+    b.keep(&codes[..1]).unwrap();
+    b.load(homes[3].has() / 4).unwrap();
+    mine_until(&homes, "Kanäle", || number(&b, "receive") > 100_000_000);
+    side.wait("passt jetzt auf deine anderen Kanäle auf");
+    side.quit();
+
+    let open = || {
+        let desk = Desk::new(homes[2].dir.clone(), Params::regtest(), Links::default(), codes.to_vec(), true, Arc::new(homes[2].way()));
+        desk.line(&format!("unlock {}", hex::encode(PASSWORD))).unwrap().unwrap();
+        desk
+    };
+    let is_waiting = |desk: &Desk| desk.line("view").unwrap().unwrap().contains(" held-");
+    let desk = open();
+    wait_until("beide Kanäle", || quick(&desk) == ("ready".into(), 600_000_000));
+    let (bill, had) = (b.bill(50_000_000).unwrap(), number(&b, "balance"));
+    drop(b);
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(desk.line(&format!("pay {bill}")).unwrap().unwrap(), "waits");
+    desk.stop();
+    drop(desk);
+    let files = ["channels.db", "paid"].map(|name| homes[2].dir.join("instant").join(name));
+    let old = files.each_ref().map(|f| std::fs::read(f).unwrap());
+
+    let b = homes[3].serve();
+    wait_until("das Geld", || number(&b, "balance") == had + 50_000_000);
+    let desk = open();
+    wait_until("der Verlauf", || desk.line("view").unwrap().unwrap().contains(" 50000000 0 quick-"));
+    // Der Wächter bekommt den neuen Stand höchstens jede Sekunde.
+    std::thread::sleep(Duration::from_millis(2_500));
+    desk.stop();
+    drop(desk);
+    host.quit();
+
+    files.iter().zip(&old).for_each(|(f, data)| std::fs::write(f, data).unwrap());
+    let desk = open();
+    wait_until("den Stand vom Wächter", || !is_waiting(&desk));
+    std::thread::sleep(Duration::from_secs(1));
+    stays_paid(&desk, &bill);
+
+    let host = homes[0].start_as(true);
+    host.wait("verbunden");
+    wait_until("den Vermittler", || quick(&desk).0 == "ready");
+    std::thread::sleep(Duration::from_secs(1));
+    stays_paid(&desk, &bill);
+    assert_eq!(number(&b, "balance"), had + 50_000_000);
+    desk.stop();
+    drop((desk, b));
+    host.quit();
+    guard.quit();
+}
+
 /// Der Betrüger legt unter vielen Namen Unsinn zum selben Kanal beim Wächter ab und reicht dann zwei alte
 /// Stände nacheinander ein. Der Wächter muss den echten trotzdem sofort finden.
 #[test]
@@ -2454,6 +2639,8 @@ fn rubbish_does_not_blind_a_watcher() {
 
 #[path = "instant/blind.rs"]
 mod blind;
+#[path = "instant/direct.rs"]
+mod direct;
 #[path = "instant/dust.rs"]
 mod dust;
 #[path = "instant/padded.rs"]
@@ -2501,4 +2688,661 @@ fn a_deposit_cannot_be_sped_up() {
     assert!(owned(&desk) + 1_000_000 > had);
     drop(desk);
     side.quit();
+}
+
+// -- An eine Adresse, ohne Rechnung ------------------------------------------
+
+/// Der lange Text, sobald der Vermittler die Karte bestätigt hat.
+fn long_address(side: &Side) -> String {
+    let start = Instant::now();
+    loop {
+        side.type_in("address");
+        let text = side.wait_any(&["Adresse, hier", "Hier kommt Geld nur"]);
+        if text.starts_with("Adresse, hier") {
+            return text.lines().last().unwrap().into();
+        }
+        assert!(start.elapsed() < PATIENCE, "keine Karte bestätigt");
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// Blöcke, bis eine Zahlung über die Kette feststeht. Jeder braucht seinen Blick auf die Kette.
+fn settle(homes: &[Home], side: &Side, part: &str) -> String {
+    let start = Instant::now();
+    loop {
+        homes[0].ask("generate 1");
+        same_height(homes);
+        while let Ok(text) = side.heard.recv_timeout(Duration::from_millis(1_200)) {
+            if text.contains(part) {
+                return text;
+            }
+        }
+        assert!(start.elapsed() < 2 * PATIENCE, "„{part}“ kam nicht");
+    }
+}
+
+fn sends(side: &Side) -> String {
+    side.type_in("sends");
+    side.wait_any(&["Noch nichts gesendet", " an rmarble1"])
+}
+
+const MARBLE: u64 = 100_000_000;
+
+#[test]
+fn an_address_is_paid_at_once() {
+    let (homes, sides) = line_of("direkt", 1);
+    let (a, b) = (&sides[0], &sides[2]);
+    let to = long_address(b);
+    assert_eq!(to.len(), 178);
+    let before = [total(a, 1), total(b, 1)];
+    a.type_in(&format!("send {to} 1"));
+    assert!(a.wait("Bezahlt").contains("Bezahlt: 1"));
+    b.wait("Erhalten: 1");
+    assert_eq!(total(b, 1), before[1] + MARBLE);
+    // Einmal Maut, wie bei einer Rechnung.
+    assert_eq!(total(a, 1), before[0] - MARBLE - MARBLE / 2_000);
+    assert!(sends(a).contains("angekommen"));
+    assert!(std::fs::read_to_string(homes[0].dir.join("instant/pledged")).unwrap_or_default().is_empty());
+    // Dieselbe Adresse geht noch einmal, die eigene nicht.
+    a.type_in(&format!("send {to} 0.5"));
+    a.wait("Bezahlt: 0.5");
+    b.type_in(&format!("send {to} 1"));
+    b.wait("deine eigene Adresse");
+    // Zu wenig für den Sofortweg: Niemand soll den Verlauf fast umsonst füllen.
+    a.type_in(&format!("send {to} 0.001"));
+    a.wait("Über die Kette gesendet: 0.001");
+    // Päckchen bleiben keine liegen. Dass der Geheimcode in keiner Datei steht, prüft `sly`.
+    assert!(homes[1].records("parcel").is_empty());
+    sides.into_iter().for_each(Side::quit);
+}
+
+/// Ist der Empfänger nicht da oder will er nichts, kommt das Geld über die Kette an, und zwar einmal.
+#[test]
+fn who_is_away_gets_paid_on_the_chain() {
+    let (homes, mut sides) = line_of("direkt-weg", 1);
+    let to = long_address(&sides[2]);
+    let had = homes[2].has();
+    sides.pop().unwrap().quit();
+    let (h, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+    h.wait("Verbindung getrennt");
+    let before = total(&a, 1);
+    a.type_in(&format!("send {to} 1"));
+    a.wait("Es geht jetzt aus dem Tresor");
+    a.wait("Über die Kette gesendet: 1");
+    a.type_in(&format!("send {to} 1"));
+    a.wait("läuft schon eine Zahlung");
+    settle(&homes, &a, "Über die Kette angekommen: 1");
+    assert_eq!((total(&a, 1), homes[2].has()), (before, had + MARBLE));
+    assert!(sends(&a).contains("über die Kette angekommen"));
+
+    // Jetzt ist er da, hat es aber abgeschaltet.
+    let b = homes[2].start();
+    b.type_in("receive off");
+    b.wait("nur über die Kette");
+    b.wait("verbunden");
+    std::thread::sleep(Duration::from_millis(700));
+    a.type_in(&format!("send {to} 2"));
+    a.wait("Über die Kette gesendet: 2");
+    settle(&homes, &a, "Über die Kette angekommen: 2");
+    assert_eq!((total(&a, 1), homes[2].has()), (before, had + 3 * MARBLE));
+    [a, h, b].into_iter().for_each(Side::quit);
+}
+
+/// Setzt den Zustand des einzigen Auftrags zurück, wie es eine alte Kopie täte.
+fn turn_back(home: &Home, state: u8) {
+    let words = WalletFile::open(&home.dir.join("wallet.txt")).unwrap().unlock(PASSWORD).unwrap();
+    let cipher = XChaCha20Poly1305::new_from_slice(&words.channel_file_key()[..]).unwrap();
+    let (name, data) = home.records("sending").remove(0);
+    let nonce: [u8; 24] = data[..24].try_into().unwrap();
+    let aad = b"marbles-sending-v1";
+    let mut raw = cipher.decrypt(&nonce.into(), chacha20poly1305::aead::Payload { msg: &data[24..], aad }).unwrap();
+    // Hash, Betrag, Maut, Kanal, Stand, Höhe, Zeit, laufende Nummer und „gelesen“ stehen davor.
+    assert!(raw[STATE] <= 6 && raw[STATE - 1] == 0, "das Format hat sich geändert");
+    raw[STATE] = state;
+    let sealed = cipher.encrypt(&nonce.into(), chacha20poly1305::aead::Payload { msg: &raw, aad }).unwrap();
+    home.put(&[(name, [&nonce[..], &sealed].concat())]);
+}
+
+const STATE: usize = 32 + 8 + 8 + 32 + 8 + 8 + 8 + 8 + 1;
+const BACK: u8 = 2;
+const PAYING: u8 = 3;
+
+/// Der Auftrag stand auf „zurück“, da wurde der Ordner kopiert. Danach zahlte das Original über die Kette. Die Kopie darf
+/// das nicht noch einmal, weder solange die Zahlung wartet noch danach.
+#[test]
+fn an_old_copy_cannot_pay_twice_on_the_chain() {
+    let (homes, mut sides) = line_of("direkt-kopie", 1);
+    let to = long_address(&sides[2]);
+    let had = homes[2].has();
+    sides.pop().unwrap().quit();
+    let (h, a) = (sides.pop().unwrap(), sides.pop().unwrap());
+    h.wait("Verbindung getrennt");
+    a.type_in(&format!("send {to} 1"));
+    a.wait("Über die Kette gesendet: 1");
+    let id = sends(&a).split(' ').next().unwrap().to_string();
+    a.quit();
+
+    // Noch nicht bestätigt: Beide Zahlungen geben dieselbe Münze aus, also gilt höchstens eine.
+    turn_back(&homes[0], BACK);
+    let a = homes[0].start();
+    a.type_in(&format!("send-chain {id}"));
+    a.wait_any(&["gesendet", "angenommen"]);
+    settle(&homes, &a, "Über die Kette angekommen: 1");
+    assert_eq!(homes[2].has(), had + MARBLE);
+    a.quit();
+
+    // Tief bestätigt. Wer selbst gesendet hat, erkennt die Zahlung wieder. Wer davon nichts weiß, schickt keine zweite.
+    for (state, said) in [(BACK, "ist unklar"), (PAYING, "Über die Kette angekommen: 1")] {
+        turn_back(&homes[0], state);
+        let a = homes[0].start();
+        a.wait(said);
+        a.type_in(&format!("send-chain {id}"));
+        a.wait("Das geht nur, wenn das Geld sicher zurück ist");
+        homes[0].ask("generate 2");
+        same_height(&homes);
+        assert_eq!(homes[2].has(), had + MARBLE);
+        a.quit();
+    }
+    h.quit();
+}
+
+/// Der Zahlende stürzt ab, nachdem die Sperre gesichert ist, und der Vermittler hat noch nichts davon gehört. Danach
+/// spielt er die Kopie von eben noch einmal ein: Ihr Kanal ist alt, und ob das Geld ankam, weiß sie nicht.
+#[test]
+fn a_lost_lock_comes_back_and_an_old_copy_of_it_stays_unclear() {
+    let (homes, mut sides) = line_of("direkt-sturz", 1);
+    let to = long_address(&sides[2]);
+    let had = homes[2].has();
+    sides.drain(..).for_each(Side::quit);
+    let old: Vec<_> = homes.iter().map(|h| std::fs::read(h.file()).unwrap()).collect();
+
+    // Der Empfänger nimmt an, sagt es aber niemandem.
+    let (h, b, a) = (homes[1].start_as(true), homes[2].start_with(false, true), homes[0].start());
+    (0..2).for_each(|_| drop(h.wait("verbunden")));
+    std::thread::sleep(Duration::from_millis(700));
+    a.type_in(&format!("send {to} 1"));
+    let start = Instant::now();
+    while !sends(&a).contains("unterwegs") {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    // Schweigt alles, geht nichts aus dem Tresor.
+    let vault = homes[0].has();
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(sends(&a).contains(": unterwegs") && homes[0].has() == vault);
+    [a, h, b].into_iter().for_each(Side::quit);
+    let locked = std::fs::read(homes[0].file()).unwrap();
+
+    // Vermittler und Empfänger wissen nichts davon.
+    (1..3).for_each(|n| std::fs::write(homes[n].file(), &old[n]).unwrap());
+    let (h, b, a) = (homes[1].start_as(true), homes[2].start(), homes[0].start());
+    // Ohne Auftrag bei der Sperre gibt der Vermittler sie zurück. Von selbst geht nach dem Absturz nichts hinaus.
+    let text = a.wait("send-chain");
+    assert!(text.contains("das Geld ist zurück") && homes[0].has() == vault);
+    a.type_in(text.rsplit(". ").next().unwrap().split_once(": ").unwrap().1);
+    a.wait("Über die Kette gesendet: 1");
+    settle(&homes, &a, "Über die Kette angekommen: 1");
+    assert_eq!(homes[2].has(), had + MARBLE);
+    a.quit();
+    let vault = homes[0].has();
+
+    std::fs::write(homes[0].file(), &locked).unwrap();
+    let a = homes[0].start();
+    a.wait("Ob 1.00000000 MRBLS ankamen, ist unklar");
+    let id = sends(&a).split(' ').next().unwrap().to_string();
+    a.type_in(&format!("send-chain {id}"));
+    a.wait("Das geht nur, wenn das Geld sicher zurück ist");
+    homes[0].ask("generate 3");
+    same_height(&homes);
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(homes[2].has(), had + MARBLE);
+    assert!(homes[0].has() >= vault);
+    [a, h, b].into_iter().for_each(Side::quit);
+}
+
+/// Der Empfänger schweigt, und der Zahlende verlässt den Kanal allein. Holt er die Sperre dort selbst zurück, ist das ein
+/// Beleg. Vorher nicht.
+#[test]
+fn a_lock_taken_back_on_the_chain_is_proof() {
+    let (mut homes, mut sides) = line_of("direkt-kette", 1);
+    let to = long_address(&sides[2]);
+    sides.pop().unwrap().quit();
+    let b = homes[2].start_with(false, true);
+    sides[1].wait("Verbindung getrennt");
+    sides[1].wait("verbunden");
+    std::thread::sleep(Duration::from_millis(700));
+    let a = sides.remove(0);
+    a.type_in(&format!("send {to} 1"));
+    let start = Instant::now();
+    while !sends(&a).contains(": unterwegs") {
+        assert!(start.elapsed() < PATIENCE);
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    b.quit();
+    sides.pop().unwrap().quit();
+    a.type_in("close-alone");
+    a.wait("Eingereicht");
+    // Bis die Sperre abläuft, dauert es mehrere hundert Blöcke. Allein hält niemand die Node auf.
+    homes.truncate(1);
+    let (start, mut step) = (Instant::now(), 2);
+    let is_closed = loop {
+        homes[0].ask(&format!("generate {step}"));
+        if start.elapsed() > Duration::from_secs(20) {
+            step = 25;
+        }
+        let said: Vec<_> = std::iter::from_fn(|| a.heard.recv_timeout(Duration::from_millis(1_100)).ok()).collect();
+        assert!(said.iter().all(|t| !t.contains("unklar")), "{said:?}");
+        // Dauerte es hier keine 45 Sekunden, weicht die Wallet gleich selbst aus.
+        if let Some(at) = said.iter().position(|t| t.contains("das Geld ist zurück") || t.contains("das Geld kam zurück")) {
+            break said[..at].iter().any(|t| t.contains("ausgezahlt und geschlossen"));
+        }
+        assert!(start.elapsed() < 4 * PATIENCE, "nie zurück: {}", sends(&a));
+    };
+    assert!(is_closed, "zu früh: Das steht erst fest, wenn der Kanal auf der Kette zu Ende ist");
+    a.quit();
+}
+
+/// Reicht der Tresor nicht, wird nichts gesendet, und kein Kanal schließt deswegen.
+#[test]
+fn a_small_vault_sends_nothing_and_closes_nothing() {
+    let (homes, sides) = line_of("direkt-arm", 1);
+    let (a, to) = (&sides[0], long_address(&sides[2]));
+    let before = (total(a, 1), homes[0].has());
+    a.type_in(&format!("send {to} {}", before.1 / MARBLE + 1));
+    a.wait("Nicht gesendet: Im Tresor ist dafür nicht genug");
+    assert!(sends(a).contains("Noch nichts gesendet"));
+    a.type_in("status");
+    assert!(a.wait("Kanal").contains("offen, verbunden"));
+    assert_eq!((total(a, 1), homes[0].has()), before);
+    sides.into_iter().for_each(Side::quit);
+}
+
+/// Leitung zum Vermittler, die seine Antwort auf den nächsten Vorschlag verschluckt.
+struct Leak {
+    armed: Arc<AtomicUsize>,
+}
+
+const OPEN: usize = 0;
+const ARMED: usize = 1;
+const CUT: usize = 2;
+
+impl Leak {
+    /// Dieselbe Einladung, nur mit unserer Adresse darin.
+    fn reroute(&self, invite: &str) -> String {
+        let (at, code) = invite.split_once('#').unwrap();
+        let (host, here) = (at.parse::<SocketAddr>().unwrap(), free_port());
+        let (listener, armed) = (TcpListener::bind(here).unwrap(), self.armed.clone());
+        std::thread::spawn(move || {
+            for near in listener.incoming().flatten() {
+                let Ok(far) = std::net::TcpStream::connect(host) else { continue };
+                let (near2, far2, armed) = (near.try_clone().unwrap(), far.try_clone().unwrap(), armed.clone());
+                std::thread::spawn(move || Self::pass(near, far, None));
+                std::thread::spawn(move || Self::pass(far2, near2, Some(armed)));
+            }
+        });
+        let secret = hex::decode(&code[..64]).unwrap();
+        let here = here.to_string();
+        let check = tagged_hash("marbles/invite", &[&Params::regtest().network_id.to_le_bytes(), here.as_bytes(), &secret]);
+        format!("{here}#{}{}", &code[..64], hex::encode(&check.0[..4]))
+    }
+
+    fn pass(mut from: std::net::TcpStream, mut to: std::net::TcpStream, armed: Option<Arc<AtomicUsize>>) {
+        use std::io::{Read, Write};
+        let mut data = [0; 65_536];
+        while let Ok(n) = from.read(&mut data) {
+            if n == 0 || armed.as_ref().is_some_and(|a| a.load(Ordering::SeqCst) == CUT) {
+                break;
+            }
+            // Eine Karte hat 1,3 kB, eine Zusage mit ihrer Unterschrift über 3 kB.
+            if n > 2_500 && armed.as_ref().is_some_and(|a| a.compare_exchange(ARMED, CUT, Ordering::SeqCst, Ordering::SeqCst).is_ok()) {
+                break;
+            }
+            if to.write_all(&data[..n]).is_err() {
+                break;
+            }
+        }
+        let _ = (from.shutdown(std::net::Shutdown::Both), to.shutdown(std::net::Shutdown::Both));
+    }
+}
+
+/// Der Zahlende hat die Sperre vorgeschlagen, die Antwort kam nie an. Der Vermittler schließt allein, entweder mit dem Stand
+/// davor oder mit dem, den nur er für gültig hält.
+fn ends_without_an_answer(name: &str, before_the_lock: bool, newer: usize) {
+    let leak = Leak { armed: Arc::new(AtomicUsize::new(OPEN)) };
+    let (mut homes, mut sides) = line_through(name, 1, |n, invite| if n == 0 { leak.reroute(&invite) } else { invite });
+    let to = long_address(&sides[2]);
+    let (b, h) = (sides.pop().unwrap(), sides.pop().unwrap());
+    let a = sides.pop().unwrap();
+    b.quit();
+    h.quit();
+    let old = std::fs::read(homes[1].file()).unwrap();
+    let (h, b) = (homes[1].start_as(true), homes[2].start_with(false, true));
+    a.wait("verbunden");
+    b.wait("verbunden");
+    std::thread::sleep(Duration::from_secs(1));
+    leak.armed.store(ARMED, Ordering::SeqCst);
+    a.type_in(&format!("send {to} 1"));
+    let start = Instant::now();
+    while leak.armed.load(Ordering::SeqCst) != CUT || !sends(&a).contains(": unterwegs") {
+        assert!(start.elapsed() < PATIENCE, "{}", sends(&a));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    b.quit();
+    h.quit();
+    if before_the_lock {
+        std::fs::write(homes[1].file(), &old).unwrap();
+    }
+    for _ in 0..newer {
+        homes[0].ask("generate 1");
+        a.type_in(&format!("send {to} 0.01 again"));
+        a.wait("Über die Kette gesendet");
+    }
+    let vault = homes[0].has();
+    let h = homes[1].start_as(true);
+    let (start, mut found, mut split, mut h) = (Instant::now(), None, false, Some(h));
+    while found.is_none() {
+        if let Some(h) = &h {
+            // Das nimmt einen Kanal nach dem anderen, und welcher zuerst kommt, ist Zufall.
+            h.type_in("close-alone");
+        }
+        homes[0].ask(if homes.len() > 1 { "generate 2" } else { "generate 25" });
+        same_height(&homes);
+        while let Ok(text) = a.heard.recv_timeout(Duration::from_millis(1_100)) {
+            split |= text.contains("nächster Schritt der Auszahlung");
+            if ["das Geld ist zurück", "das Geld kam zurück", "ist unklar"].iter().any(|p| text.contains(p)) {
+                found = Some(text);
+            }
+        }
+        // Unter Last dauern die vielen Blöcke lange. Was in der letzten Runde kam, zählt noch.
+        assert!(found.is_some() || start.elapsed() < 12 * PATIENCE, "{}", sends(&a));
+        // Aufgeteilt ist es. Jetzt fehlt nur noch die Sperre, und die läuft erst nach mehreren hundert Blöcken ab.
+        if split && let Some(h) = h.take() {
+            h.quit();
+            homes.truncate(1);
+        }
+    }
+    let text = found.unwrap();
+    assert_eq!(text.contains("unklar"), !before_the_lock, "{text}");
+    if !before_the_lock {
+        assert!(sends(&a).contains("ungeklärt"));
+        homes[0].ask("generate 2");
+        std::thread::sleep(Duration::from_millis(1_500));
+        assert!(homes[0].has() >= vault, "nichts aus dem Tresor");
+        // Solange niemand das weiß, wäre die nächste Zahlung dorthin eine zweite.
+        a.type_in(&format!("send {to} 1"));
+        a.wait("läuft schon eine Zahlung");
+        a.type_in(&format!("send-drop {}", sends(&a).split(' ').next().unwrap()));
+        a.wait("Verworfen");
+        a.type_in(&format!("send {to} 1"));
+        a.wait("Über die Kette gesendet");
+    }
+    a.quit();
+    h.into_iter().for_each(Side::quit);
+}
+
+#[test]
+fn a_channel_that_ends_before_the_lock_is_proof() {
+    ends_without_an_answer("direkt-davor", true, 0);
+}
+
+#[test]
+fn a_channel_that_ends_later_than_we_know_proves_nothing() {
+    ends_without_an_answer("direkt-danach", false, 0);
+}
+
+/// Inzwischen sind mehr neuere erledigt, als die Wallet aufhebt. Die alte bleibt trotzdem stehen, sonst warnt niemand mehr.
+#[test]
+fn an_unclear_payment_is_not_forgotten() {
+    ends_without_an_answer("direkt-alt", false, 52);
+}
+
+/// Alle drei gehen zu beliebigen Zeiten aus und wieder an. Jede Zahlung kommt höchstens einmal an, und was die Wallet
+/// angekommen nennt, ist auch da.
+#[test]
+fn whatever_happens_nothing_is_paid_twice() {
+    let (homes, sides) = line_of("direkt-zufall", 1);
+    let to = long_address(&sides[2]);
+    let start_one = |n: usize| homes[n].start_as(n == 1);
+    let had = homes[2].has() + total(&sides[2], 1);
+    let mut sides: Vec<_> = sides.into_iter().map(Some).collect();
+    let word = std::env::var("MARBLES_DICE").unwrap_or_else(|_| std::process::id().to_string());
+    println!("MARBLES_DICE={word}");
+    let mut dice = u32::from_le_bytes(tagged_hash("test", &[word.as_bytes()]).0[..4].try_into().unwrap());
+    let mut roll = |most: u32| {
+        dice = dice.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+        (dice >> 16) % most
+    };
+    for round in 0..12u32 {
+        if sides[0].is_none() {
+            sides[0] = Some(start_one(0));
+            std::thread::sleep(Duration::from_millis(u64::from(roll(900))));
+        }
+        // Lauter verschiedene Beträge, dann fällt jede doppelte in der Summe auf.
+        sides[0].as_ref().unwrap().type_in(&format!("send {to} 0.{:02}{round:02} again", 10 + round));
+        std::thread::sleep(Duration::from_millis(u64::from(roll(250))));
+        let n = roll(3) as usize;
+        match sides[n].take() {
+            Some(side) => side.quit(),
+            None => sides[n] = Some(start_one(n)),
+        }
+        if roll(3) == 0 {
+            homes[0].ask("generate 1");
+            same_height(&homes);
+        }
+    }
+    let sides: Vec<_> = sides.into_iter().enumerate().map(|(n, s)| s.unwrap_or_else(|| start_one(n))).collect();
+    let start = Instant::now();
+    let list = loop {
+        homes[0].ask("generate 1");
+        same_height(&homes);
+        std::thread::sleep(Duration::from_millis(1_200));
+        let list = sends(&sides[0]);
+        if !list.contains("unterwegs") {
+            break list;
+        }
+        assert!(start.elapsed() < 3 * PATIENCE, "{list}");
+    };
+    let units = |l: &str| l.split(' ').nth(1).unwrap().replace('.', "").parse::<u64>().unwrap();
+    let arrived: u64 = list.lines().filter(|l| l.contains("angekommen")).map(units).sum();
+    assert!(!list.contains("ungeklärt"), "{list}");
+    assert_eq!(homes[2].has() + total(&sides[2], 1), had + arrived, "{list}");
+    sides.into_iter().for_each(Side::quit);
+}
+
+/// Dieselbe alte Kopie, aber den neuesten Stand bringt der Wächter, und der Vermittler kommt erst danach wieder.
+#[test]
+fn an_address_is_not_paid_again_when_the_watcher_answers_first() {
+    let mut homes = vec![Home::new("direkt-wacht-host", &[])];
+    for name in ["guard", "a", "b"] {
+        homes.push(Home::new(&format!("direkt-wacht-{name}"), &[homes[0].addr()]));
+    }
+    for (n, blocks) in [(0, 20), (1, 20), (2, 4), (3, 4), (0, 6)] {
+        homes[n].ask(&format!("generate {blocks}"));
+        same_height(&homes);
+    }
+    let (host, guard) = (homes[0].start_as(true), homes[1].start_as(true));
+    let codes = [host_code(&host), host_code(&guard)];
+    let (a, b) = (homes[2].start(), homes[3].start());
+    for (side, code) in [(&a, &codes[0]), (&a, &codes[1]), (&b, &codes[0])] {
+        side.type_in(&format!("open {code} 3"));
+        side.wait("Einzahlung verschickt");
+        homes[0].ask("generate 1");
+        same_height(&homes);
+    }
+    // Bis auch der Vermittler seinen Kanal zum Empfänger eröffnet hat.
+    let start = Instant::now();
+    loop {
+        homes[0].ask("generate 2");
+        same_height(&homes);
+        std::thread::sleep(Duration::from_millis(1_200));
+        b.type_in("status");
+        let text = b.wait("Kanal");
+        if text.matches(": offen, verbunden").count() == 2 {
+            break;
+        }
+        assert!(start.elapsed() < 2 * PATIENCE, "{text}");
+    }
+    a.wait("passt jetzt auf deine anderen Kanäle auf");
+    let (to, had) = (long_address(&b), total(&b, 2));
+    b.quit();
+    let b = homes[3].start_with(false, true);
+    (0..2).for_each(|_| drop(b.wait("verbunden")));
+    std::thread::sleep(Duration::from_secs(1));
+    a.type_in(&format!("send {to} 0.5"));
+    let start = Instant::now();
+    while !sends(&a).contains(": unterwegs") {
+        assert!(start.elapsed() < PATIENCE, "{}", sends(&a));
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    a.quit();
+    let old = std::fs::read(homes[2].file()).unwrap();
+
+    b.quit();
+    let (a, b) = (homes[2].start(), homes[3].start());
+    a.wait("Bezahlt: 0.5");
+    // Der Wächter bekommt den neuen Stand höchstens jede Sekunde.
+    std::thread::sleep(Duration::from_millis(2_500));
+    a.quit();
+    host.quit();
+
+    let vault = homes[2].has();
+    std::fs::write(homes[2].file(), &old).unwrap();
+    let a = homes[2].start();
+    a.wait("ist unklar");
+    a.wait("Stand vom Wächter wiederhergestellt");
+    let host = homes[0].start_as(true);
+    (0..2).for_each(|_| drop(host.wait("verbunden")));
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(sends(&a).contains("ungeklärt"));
+    homes[0].ask("generate 2");
+    same_height(&homes);
+    std::thread::sleep(Duration::from_millis(1_500));
+    assert_eq!((homes[2].has(), total(&b, 2)), (vault, had + MARBLE / 2));
+    [a, b, host, guard].into_iter().for_each(Side::quit);
+}
+
+/// Ein Handy zahlt, der Empfänger ist nicht da. Auch das Handy merkt, wann seine Zahlung über die Kette feststeht.
+#[test]
+fn a_phone_pays_an_address() {
+    let host = Home::new("direkt-handy-host", &[]);
+    let peers = [host.addr()];
+    let homes = [host, Home::phone("direkt-handy-a", &peers), Home::new("direkt-handy-b", &peers)];
+    homes[0].ask("generate 20");
+    for n in [1, 2] {
+        let to = homes[n].ask("address");
+        let mut node = |line: &str| homes[0].way()(line);
+        marbles::signer::Signer { dir: &homes[0].dir, params: &Params::regtest(), node: &mut node }.run(&["send", &to, "8"], PASSWORD).unwrap();
+        homes[0].ask("generate 1");
+    }
+    same_height(&homes);
+    let sides = homes.each_ref().map(|h| h.start_as(std::ptr::eq(h, &homes[0])));
+    let [host, a, b] = &sides;
+    let code = host_code(host);
+    for side in [a, b] {
+        side.type_in(&format!("open {code} 2"));
+        side.wait("Einzahlung verschickt");
+        homes[0].ask("generate 1");
+        same_height(&homes);
+    }
+    let start = Instant::now();
+    for side in [a, b] {
+        loop {
+            homes[0].ask("generate 1");
+            same_height(&homes);
+            std::thread::sleep(Duration::from_millis(1_200));
+            side.type_in("status");
+            let text = side.wait("  du ");
+            if text.matches(": offen, verbunden").count() == 2 {
+                break;
+            }
+            assert!(start.elapsed() < 4 * PATIENCE, "{text}\n{:#?}", host.heard.try_iter().collect::<Vec<_>>());
+        }
+    }
+    let to = long_address(b);
+    a.type_in(&format!("send {to} 0.5"));
+    a.wait("Bezahlt: 0.5");
+    b.wait("Erhalten: 0.5");
+    // Das Handy nimmt auch an.
+    let back = long_address(a);
+    b.type_in(&format!("send {back} 0.25"));
+    b.wait("Bezahlt: 0.25");
+    a.wait("Erhalten: 0.25");
+    b.type_in("receive off");
+    b.wait("nur über die Kette");
+    let had = homes[2].has();
+    a.type_in(&format!("send {to} 1"));
+    a.wait("Über die Kette gesendet: 1");
+    settle(&homes, a, "Über die Kette angekommen: 1");
+    assert_eq!(homes[2].has(), had + MARBLE);
+    sides.into_iter().for_each(Side::quit);
+}
+
+/// Das veröffentlichte Programm als Gegenseite. In `MARBLES_ALT` steht, wo es liegt.
+fn start_old(home: &Home, hosting: bool) -> Side {
+    use std::io::{BufRead, BufReader, Write};
+    let program = std::env::var("MARBLES_ALT").expect("MARBLES_ALT nennt das alte Programm");
+    let (lines, typed) = channel::<String>();
+    let (said, heard) = channel();
+    let mut command = std::process::Command::new(program);
+    command.args(["--net", "regtest", "--lang", "de", "--listen", &home.listen.to_string(), "--data"]).arg(&home.dir);
+    command.args(hosting.then_some("--host")).arg("instant");
+    let mut child = command.stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let (mut to, from) = (child.stdin.take().unwrap(), BufReader::new(child.stdout.take().unwrap()));
+    writeln!(to, "{PASSWORD}").unwrap();
+    std::thread::spawn(move || from.lines().map_while(Result::ok).for_each(|l| drop(said.send(l))));
+    let thread = std::thread::spawn(move || {
+        typed.iter().for_each(|l| writeln!(to, "{l}").unwrap());
+        drop(to);
+        child.wait().map(drop).map_err(|e| e.to_string())
+    });
+    let side = Side { lines: Some(lines), heard, thread: Some(thread) };
+    side.wait("Bereit");
+    side
+}
+
+/// 0.7.3 in jeder Rolle: Rechnungen gehen wie immer, an eine Adresse geht es über die Kette, und keine Leitung bricht ab.
+#[test]
+#[ignore = "braucht das alte Programm, siehe start_old"]
+fn the_released_version_still_fits() {
+    let (homes, sides) = line_of("direkt-alt", 1);
+    let to = long_address(&sides[2]);
+    let mut sides: Vec<_> = sides.into_iter().map(Some).collect();
+    for old in [2, 1, 0] {
+        sides[old].take().unwrap().quit();
+        sides[old] = Some(start_old(&homes[old], old == 1));
+        (0..if old == 1 { 2 } else { 1 }).for_each(|_| drop(sides[old].as_ref().unwrap().wait(": verbunden")));
+        std::thread::sleep(Duration::from_secs(1));
+        // Bis hierher riss die Leitung, weil wir das Programm tauschten.
+        sides.iter().flatten().for_each(|s| s.heard.try_iter().for_each(drop));
+        let [a, _, b] = [0, 1, 2].map(|n| sides[n].as_ref().unwrap());
+        b.type_in("request 0.5");
+        let bill = loop {
+            let text = b.wait("marbles-pay-");
+            if let Some(line) = text.lines().find(|l| l.starts_with("marbles-pay-")) {
+                break line.to_string();
+            }
+        };
+        a.type_in(&format!("pay {bill}"));
+        a.wait("Bezahlt: 0.5");
+        if old != 0 {
+            let had = homes[2].has();
+            a.type_in(&format!("send {to} 0.75"));
+            a.wait("Über die Kette gesendet: 0.75");
+            settle(&homes, a, "Über die Kette angekommen: 0.75");
+            assert_eq!(homes[2].has(), had + MARBLE * 3 / 4);
+        }
+        for (n, side) in sides.iter().flatten().enumerate() {
+            let said: Vec<_> = side.heard.try_iter().collect();
+            assert!(said.iter().all(|t| !t.contains("beendet") && !t.contains("getrennt")), "{old} alt, {n}: {said:#?}");
+        }
+        sides[old].take().unwrap().quit();
+        sides[old] = Some(homes[old].start_as(old == 1));
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    // Danach geht es wieder sofort.
+    let a = sides[0].as_ref().unwrap();
+    std::thread::sleep(Duration::from_secs(4));
+    a.type_in(&format!("send {to} 0.5"));
+    a.wait("Bezahlt: 0.5");
+    sides.into_iter().flatten().for_each(Side::quit);
 }

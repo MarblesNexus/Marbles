@@ -5,6 +5,11 @@
 //!
 //! Es wird nur angehängt, denn Dienst und Oberfläche schreiben beide.
 
+use crate::codec::Reader;
+use crate::coins::{point_bytes, read_point};
+use crate::contacts::replace;
+use crate::types::OutPoint;
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Write};
 use std::path::Path;
@@ -39,6 +44,23 @@ pub fn note(dir: &Path, ids: &[String]) -> Result<(), String> {
         file.sync_all()
     };
     write().map_err(|e: std::io::Error| format!("{}: {e}", dir.join(FILE).display()))
+}
+
+const PLEDGED: &str = "pledged";
+
+/// Guthaben, die ein Auftrag aus `direct` festhält. Hier steht nur ein Merkzettel für alle, die `channels.db` nicht lesen
+/// können: Fehlt er, geht höchstens ein Rückfall über die Kette nicht mehr. Doppelt zahlt deshalb niemand.
+pub fn pledged(dir: &Path) -> HashSet<OutPoint> {
+    let text = std::fs::read_to_string(dir.join(PLEDGED)).unwrap_or_default();
+    let read = |line: &str| read_point(&mut Reader::new(&hex::decode(line).ok()?)).ok();
+    text.lines().filter_map(read).collect()
+}
+
+pub fn pledge(dir: &Path, coins: &HashSet<OutPoint>) {
+    if *coins != pledged(dir) {
+        let text: String = coins.iter().map(|at| hex::encode(point_bytes(at)) + "\n").collect();
+        let _ = replace(&dir.join(PLEDGED), text.as_bytes());
+    }
 }
 
 #[cfg(test)]

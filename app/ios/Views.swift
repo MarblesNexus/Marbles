@@ -607,7 +607,7 @@ struct Contacts: View {
 
     private func remove(_ c: Contact) {
         Task {
-            if await store.attempt("contact-remove \(c.name)") != nil { store.say(tr("Kontakt gelöscht")) }
+            if await store.attempt("contact-remove \(c.address)") != nil { store.say(tr("Kontakt gelöscht")) }
             await store.refresh()
         }
     }

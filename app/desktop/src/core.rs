@@ -27,6 +27,8 @@ pub enum Reply {
     Payment(Result<Payee, String>),
     /// Neue Rechnung über diesen Betrag.
     Bill(u64, Answer),
+    /// Diese zurückgekommene Zahlung aus dem Tresor schicken, und was das kostet.
+    Resend(Order, Answer),
     /// Befehl aus einem Fenster mit Passwort.
     Signed(Answer),
     /// Adressbuch: Adresse und Name.
@@ -41,8 +43,22 @@ pub enum Reply {
 
 /// Wohin eine Zahlung geht, wie viel, und was der Kern zum Weg sagt.
 pub enum Payee {
-    Address(String, u64, Way),
+    Address(Target),
     Bill(String, u64, Way),
+}
+
+pub struct Target {
+    pub address: String,
+    pub units: u64,
+    pub way: Way,
+    /// Geht es sofort: Wie käme es sonst an? `None`: gar nicht.
+    pub vault: Option<Way>,
+    /// Mit einer Rechnung ginge es sofort.
+    pub bill: bool,
+    /// Dorthin ist noch eine Zahlung offen.
+    pub again: bool,
+    /// Kennung dieser einen Zahlung, wenn es sofort geht. Der Kern bezahlt sie nur einmal.
+    pub tag: String,
 }
 
 /// Den Weg wählt der Kern, siehe `marbles::instant::Desk`.
@@ -89,7 +105,15 @@ impl Payee {
         let answer = s.call(&line)?;
         match answer.split(' ').collect::<Vec<_>>()[..] {
             ["bill", amount, _, way] => Ok(Payee::Bill(to, units(amount)?, Way::parse(way))),
-            ["address", amount, way] => Ok(Payee::Address(to, units(amount)?, Way::parse(way))),
+            ["address", amount, way, ref more @ ..] => Ok(Payee::Address(Target {
+                address: to,
+                units: units(amount)?,
+                way: Way::parse(way),
+                vault: more.iter().find_map(|w| w.strip_prefix("vault:")).map(Way::parse),
+                bill: more.contains(&"bill"),
+                again: more.contains(&"again"),
+                tag: more.iter().find_map(|w| w.strip_prefix("tag:")).unwrap_or_default().into(),
+            })),
             _ => Err(bad()),
         }
     }
@@ -231,9 +255,9 @@ impl Entry {
         words::can_speed_up(self.word(), self.block.is_none(), &self.txid)
     }
 
-    /// Wartet sie auf den Empfänger statt auf einen Block?
-    pub fn is_held(&self) -> bool {
-        words::is_held(&self.txid)
+    /// Ging sie über Marble Run?
+    pub fn is_quick(&self) -> bool {
+        words::is_quick(&self.txid)
     }
 }
 
@@ -269,6 +293,15 @@ pub struct Run {
     pub note: Option<(String, u64, String)>,
 }
 
+/// Eine Zahlung, bei der der Nutzer etwas entscheiden kann.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Order {
+    pub id: String,
+    /// `back`, `stuck` oder `unclear`.
+    pub state: String,
+    pub text: String,
+}
+
 /// Stand der Node, aus der Antwort auf `view`.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct Snapshot {
@@ -278,6 +311,11 @@ pub struct Snapshot {
     pub maturing: u64,
     pub pending: u64,
     pub address: String,
+    /// Kommt an `address` Geld sofort an, steht hier ihre kurze Form.
+    pub short: Option<String>,
+    /// Soll es sofort ankommen? `None`: Das ist hier nicht zu wählen.
+    pub reach: Option<bool>,
+    pub orders: Vec<Order>,
     /// Adressen aus dem Adressbuch, an die noch nie etwas ging.
     pub unpaid: Vec<String>,
     pub entries: Vec<Entry>,
@@ -321,6 +359,9 @@ impl Snapshot {
                 ("chain", _) => s.height = int(1),
                 ("balance", _) => (s.available, s.maturing, s.pending) = (int(1), int(2), int(3)),
                 ("receive", _) => s.address = word(1).into(),
+                ("short", _) => s.short = Some(word(1).into()),
+                ("reach", _) => s.reach = Some(word(1) == "on"),
+                ("order", _) => s.orders.push(Order { id: word(1).into(), state: word(2).into(), text: w.get(3..).unwrap_or_default().join(" ") }),
                 ("mined", _) => s.mined = words::Mined::parse(line),
                 ("unpaid", _) => s.unpaid.push(word(1).into()),
                 ("peers", _) => s.peers = int(1) as usize,

@@ -2,6 +2,23 @@
 
 Alle Versionen laufen im Testnetz. Coins haben keinen Wert.
 
+## 0.8.0
+
+- **Sofort an eine Adresse zahlen:** Haben beide Marble Run aufgeladen und beim selben Vermittler einen Kanal, kommt eine Zahlung an eine
+  Adresse in Sekunden an, ohne Rechnung. Ist der Empfänger gerade nicht erreichbar, kommt das Geld aus dem Tresor, und die App sagt es.
+  Wer das nicht will, wählt „Lieber gleich aus dem Tresor“
+- **Neue Adressen sind etwa doppelt so lang.** Alte bleiben gültig. Für alle mit einer älteren Version zeigt „Empfangen“ daneben die kurze
+- „Geld sofort empfangen“ lässt sich unter „Empfangen“ abschalten
+- Kam eine Zahlung zurück, fragt die App, ob sie aus dem Tresor gehen soll. Von selbst zahlt sie nie ein zweites Mal
+- Kommt das erste Geld an, fragt die App einmal, ob ein Teil davon in Marble Run soll. Ohne Zustimmung geschieht nichts
+- **Die Maut beträgt höchstens 0,005 Marbles** je Vermittler statt 0,05
+- **Behoben:** Unter Windows konnte die Node anhalten, wenn ein anderes Programm gerade eine ihrer Dateien las, etwa ein Virenscanner
+- **Vermittler bitte zuerst aktualisieren, Wallets danach:** Ein Vermittler mit 0.7.3 lehnt Zahlungen über 10 Marbles von neueren
+  Wallets ab, weil ihm die Maut zu klein ist. Verloren geht dabei nichts
+- **Zurück auf 0.7.3:** Dort ist Geld auf den neuen langen Adressen nicht zu sehen, und nach längerer Zeit fehlt vielleicht auch Wechselgeld, bis
+  `marbles wallet-refill` läuft. Verloren ist nichts, mit dieser Version ist alles wieder da
+- Die leichte Wallet sucht nach dem Aktualisieren einmal länger, weil sie nach beiden Arten von Adressen fragt
+
 ## 0.7.3
 
 - **Bitte alle zügig aktualisieren, vor allem Vermittler, Miner und wer Marble Run benutzt.** Diese Version schließt mehrere

@@ -14,7 +14,7 @@ outdated split costs nobody the deposit. That is the idea of [Eltoo](https://bit
 Bitcoin's rules do not allow.
 
 Strangers pay each other through **hosts**. Anyone can be one by keeping a node online and putting in coins. A host
-charges 0.05 percent per payment, at most 0.05 MRBLS. It can delay a payment. It must not be able to keep one.
+charges 0.05 percent per payment, at most 0.005 MRBLS. It can delay a payment. It must not be able to keep one.
 
 A post-quantum signature with its key takes 5,261 bytes, and several cannot be merged into one. A hash takes 32.
 The guiding rule is therefore: hashes instead of signatures wherever possible.
@@ -59,6 +59,58 @@ locked payments per channel, 200 between two hosts. If somebody stops answering,
 
 **First contact.** A host's address contains a fingerprint of its key. The first call agrees on a secret with ML-KEM-768.
 Somebody who steals the host's key later can read recorded first calls, but cannot move money with them.
+
+## Paying an address
+
+A bill needs the recipient first: their wallet makes up the secret and hands out its hash. An address can also be paid
+instantly without one. For now this works if both sides have a channel with **the same host**. Every other payment to an address
+goes over the chain. Code: `src/mailbox.rs`, `src/instant/cards.rs`, `src/instant/direct.rs`.
+
+**The address.** Newer wallets give every address a mailbox: an ML-KEM-768 key pair and a secret of 16 bytes, both derived from
+the 24 words. A hash of the public key and the 16 bytes is part of the address itself, so nobody can attach a mailbox of their own
+to somebody else's address. The text to hand out contains the address, the 16 bytes and the fingerprint of the host. On the test
+network it has 178 characters instead of 82, or 242 with two hosts. Short addresses stay valid and are always paid on the chain.
+Wallets up to 0.7.3 understand only those.
+
+**The payment.**
+
+1. The public key is too long for the text, so the recipient's host keeps it on a sealed card. The payer fetches the card, opens
+   it with the 16 bytes and checks it against the address.
+2. The payer's wallet seals a fresh shared secret with that key. The code that redeems the payment is a hash of it, the
+   sealed parcel, the network, the address, the amount and the 16 bytes. The wallet then forgets the code. From now on only
+   the recipient can compute it.
+3. The amount is locked as with a bill, and the host passes on the sealed parcel with it.
+4. The recipient's wallet opens the parcel, recomputes the code from its own address and the amount, and redeems only if everything
+   fits. A host that changes the amount, the parcel or the mailbox gets nothing, and the payment goes back.
+
+**If the host already knows that the recipient cannot be reached,** it does not wait but gives the money back. The payment then
+leaves from the vault and needs about a minute, provided the vault holds enough, the password was entered and the network fee stays
+within the limit shown before. The app says so before sending, and again when it happens. It does not tell the payer the reason.
+
+**Never both.** The danger is a payment that arrives instantly and once more from the vault. Therefore:
+
+- The order is written to disk in the same step as the lock. It counts as returned only with proof: a rejection in a state signed
+  by both sides, or the outcome on the chain. A timeout or a lost connection is not proof.
+- Without proof nothing leaves the vault. The app says that the money is still on its way and asks not to send it again.
+- When the amount is locked, the order also names one coin in the vault. Every payment from the vault for this order has to spend
+  that coin, so the chain accepts only one of them.
+- If nothing has been locked after 45 seconds, the wallet pays from the vault. Once an amount has been locked, it switches to the
+  vault by itself only within those 45 seconds. After that it asks.
+- After restoring an old copy the wallet may not know how a payment ended. It then says so, does not pay again by itself, and asks you
+  to check with the recipient first.
+
+**What this costs.**
+
+- The host's toll as with a bill, or the network fee if the payment leaves from the vault.
+- The host sees who pays whom, when and how much, as with bills. It also sees that several payments go to the same address.
+  If the address is public, it can link it to its customer. Give each contact their own address.
+- A host that goes silent can block the amount. Close the channel by hand within the first six days and it is back after about nine.
+  If you leave it to the wallet, it takes about twelve. If the recipient's app vanishes in the middle of a payment, it takes about six.
+  All of this takes longer while blocks are full. Neither of them can keep the money.
+- Somebody who has your address can find out whether your app is open by paying you. The smallest instant payment is 0.01 MRBLS,
+  and after five rejected ones from the same payer the host answers by itself for up to ten minutes. Receiving instantly can be switched off.
+- If ML-KEM falls, a host could redeem payments to addresses whose 16 bytes it knows, for example published ones.
+- It is no receipt for third parties. A shop should use a bill.
 
 ## Groups
 
@@ -153,7 +205,8 @@ still exists. If the only host hides the newest state, nobody notices.
 | Topped up by hand | 1 to 25 MRBLS, up to 20 with one host and the rest with another. Received payments come on top. Nothing moves in unless the owner says so, or turned on automatic top-up |
 | Receiving within seconds | only after topping up. Everybody else is paid on the chain |
 | Without entering the password again | 1 MRBLS per payment, 5 in total |
-| Waiting for a recipient whose app is closed | up to 1 MRBLS for up to one day |
+| Waiting for a recipient whose app is closed | with a bill, up to 1 MRBLS for up to one day. Payments to an address leave from the vault instead |
+| Paying an address instantly | from 0.01 MRBLS, both with the same host |
 | No instant route | the same bill is paid on the chain |
 
 ## Everybody leaves at once
@@ -196,6 +249,8 @@ The waiting period never becomes shorter than the promised three days of blocks.
   turn, and the tests noticed every time.
 - `tests/channel.rs`: cheating with every old state, lost messages, old backups, aborts in the middle of a payment.
 - `tests/group.rs`, `tests/instant.rs`: groups, routing, silent hosts, cheating customers.
+- `tests/instant/direct.rs`, `src/instant/sly.rs`: paying an address with crashes, old copies, repeated clicks and a host that changes
+  amounts and parcels.
 - `sim/layer2.py`: a model in which the attacker builds random payments from everything it knows. It leaves out fees, full
   blocks and real cryptography.
 - `tools/chaos-instant.py`: one host and four customers that are killed at random while paying.
@@ -209,5 +264,6 @@ All of this comes from the same author as the code. It shows that known attacks 
 3. Are the deadlines between two hops wide enough if blocks are full and both neighbors work against us?
 4. Can a watcher be made to miss an old state, for example by feeding it false ones?
 5. Does a wallet ever sign before the state is safely stored?
+6. Can a payment to an address arrive twice, once instantly and once from the vault?
 
 Please report what you find as described in [SECURITY.md](SECURITY.md).

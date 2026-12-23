@@ -20,6 +20,7 @@ pub mod helper;
 pub mod history;
 pub mod instant;
 pub mod ledger;
+pub mod mailbox;
 pub mod light;
 pub mod mempool;
 pub mod miner;

@@ -31,6 +31,7 @@ enum Preview {
             ("words", .showWords(words: words, password: ""), .overview),
             ("overview", .wallet, .overview), ("receive", .wallet, .receive), ("send", .wallet, .send), ("mining", .wallet, .mining), ("contacts", .wallet, .contacts),
             ("run-empty", .wallet, .overview), ("run-ready", .wallet, .overview), ("run-moving", .wallet, .overview), ("run-load", .wallet, .overview), ("run-unload", .wallet, .overview), ("run-note", .wallet, .overview), ("run-locked", .wallet, .overview), ("request", .wallet, .receive), ("bill", .wallet, .receive), ("tor", .wallet, .overview),
+            ("now", .wallet, .send), ("short", .wallet, .receive), ("offer", .wallet, .overview), ("order", .wallet, .overview), ("lost", .wallet, .overview),
         ]
         for dark in [false, true] {
             let fresh = Snapshot("entry in 134 1 5000000000 0 e info x").entries[0]
@@ -40,6 +41,24 @@ enum Preview {
                 (store.view, store.stage, store.tab) = (demo(), stage, tab)
                 store.contacts = ["Bäckerei Süd", "Mama", "Oma Erna"].enumerated().map { Contact(name: $1, address: store.view.address + "\($0)") }
                 switch name {
+                case "short", "receive":
+                    store.view.instant = Instant(state: .ready, balance: 950_000_000, room: 1_200_000_000, free: 100_000_000)
+                    (store.view.short, store.view.address, store.view.reach, store.wantsShort) = (store.view.address, long, true, name == "short")
+                case "offer":
+                    store.view.instant.state = .off
+                    (store.view.hints, store.view.run.says) = ([], Phrase.runEmpty.text)
+                    store.view.run.note = .init(name: "offer", units: 1_000_000_000, text: tr("Für Sofortzahlungen aufladen? Mit {} Marbles in Marble Run bezahlst und empfängst du in Sekunden. Das Aufladen dauert etwa 10 Minuten und kostet weniger als 0,001 Marbles Netzgebühr.", "10,00"))
+                case "order":
+                    store.view.hints = []
+                    store.view.orders = [
+                        Order(id: "a", state: .back, text: tr("{} Marbles an {} wurden nicht gesendet. Das Geld gehört weiter dir.", "15,00", "Oma Erna")),
+                        Order(id: "b", state: .stuck, text: tr("{} Marbles an {} hängen fest, denn ein Teil des Geldes dafür fehlt gerade in der Blockchain. Sende sie nur hier noch einmal, dann kommen sie sicher nur einmal an.", "15,00", "Oma Erna")),
+                        Order(id: "c", state: .unclear, text: tr("Ob {} Marbles an {} ankamen, ist unklar. Frag nach, bevor du noch einmal zahlst.", "15,00", "Oma Erna")),
+                    ]
+                case "lost":
+                    store.view.hints = []
+                    let extra = Snapshot("wait out 1500000000 500000 lock-a info \(tr("noch unterwegs ✓ · Spätestens in {} Tagen ist das Geld zurück", 6))\nentry out 134 \(Int(Date().timeIntervalSince1970) - 400) 200000000 100000 lost-a warn \(tr("ungeklärt, frag den Empfänger"))")
+                    store.view.entries.insert(contentsOf: extra.entries, at: 0)
                 case "send", "request", "bill": store.view.instant = Instant(state: .ready, balance: 950_000_000, room: 1_200_000_000, free: 100_000_000)
                 case let run where run.hasPrefix("run-"):
                     let state: Instant.State = ["run-empty": .off, "run-locked": .locked, "run-moving": .opening][run] ?? .ready
@@ -56,10 +75,19 @@ enum Preview {
                 if name == "send-full" { store.recipient = "tmarble101\(String(repeating: "3fa94c07", count: 8))a1b2c3d5" }
                 if name == "bill" { store.bill = Bill(code: "marbles-pay-" + String(repeating: "3fa94c07", count: 35), units: 350_000_000) }
                 let view = RootView(store: store).frame(width: 940, height: 660).background(.background)
-                save(view, dark: dark, to: "\(folder)/\(name)-\(dark ? "dunkel" : "hell").png")
+                let path = "\(folder)/\(name)-\(dark ? "dunkel" : "hell").png"
+                if name == "now", let to = Target(address: long, answer: "address 80000000 40000 tag:aa vault:chain:40000 again") {
+                    store.view.instant.free = 100_000_000
+                    save(PasswordSheet(store: store, to: to, name: "Oma Erna", more: "") { _ in }.background(.background), dark: dark, to: path)
+                } else {
+                    save(view, dark: dark, to: path)
+                }
             }
         }
     }
+
+    /// Eine Adresse, an der Geld sofort ankommt.
+    private static let long = "tmarble101" + String(repeating: "3fa94c07", count: 21)
 
     private static func demo() -> Snapshot {
         let now = Int(Date().timeIntervalSince1970)

@@ -39,7 +39,7 @@ const LOOT: u64 = 200_000_000;
 const FEES: u64 = 1_000_000;
 
 fn payout(home: &Home) -> Address {
-    WalletFile::open(&home.dir.join("wallet.txt")).unwrap().unlock(PASSWORD).unwrap().address_at(0)
+    WalletFile::open(&home.dir.join("wallet.txt")).unwrap().unlock(PASSWORD).unwrap().address()
 }
 
 /// Ein winziger Kanal, dessen beide Seiten derselben Person gehören, schon eingezahlt.
@@ -52,8 +52,7 @@ fn tiny(home: &Home) -> [Channel; 2] {
     let output = funding(&cards, 1_000_000, deal).unwrap();
     let mut way = home.way(None);
     let mut signer = Signer { dir: &home.dir, params: &params, node: &mut way };
-    let mut book = crate::book::Book::open(&home.dir.join("wallet.txt")).unwrap();
-    book.check(&wallet).unwrap();
+    let book = signer.checked_book(&wallet).unwrap();
     let tx = signer.prepare(&wallet, &book, Key::Everyday, output.to, output.amount, u64::MAX).unwrap();
     signer.submit(&tx).unwrap();
     let at = OutPoint { txid: tx.txid(), index: tx.outputs.iter().position(|o| *o == output).unwrap() as u32 };

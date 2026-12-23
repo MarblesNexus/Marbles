@@ -26,6 +26,7 @@ Dann steht in ihrer Spalte `nein: ruht`. Mit `MARBLES_IPHONE=1` baut und prüft 
 | Murmel zeigt, wie weit das Geld unterwegs ist | `.road` | ja | nein: ruht | ja | ja |
 | Hinweise zu Marble Run lesen und wegklicken | `instant-noted` | ja | nein: ruht (`RunNote`) | ja | ja |
 | Vor dem Senden sagen, wie lange es dauert | `BY_BLOCK` | ja (`way.text`) | ja (`way.text`) | ja (`way.text`) | ja |
+| Sagen, dass es mit einer Rechnung sofort ginge | `ASK_BILL` | ja (`to.about`) | nein: ruht | ja | ja |
 | Netzgebühr vor dem Senden zeigen, auch wenn sie bei Andrang höher ist | `BUSY` | ja (`way.text`) | ja (`way.text`) | ja (`way.text`) | ja |
 | Sagen, was mit Marble Run gerade ist, auch die Suche nach Guthaben von früher | `.says` | ja | ja | ja | ja |
 | Beim Öffnen einmal danach fragen | `hasAsked` | ja | ja | ja (`has_asked`) | ja (`has_asked`) |
@@ -34,13 +35,23 @@ Dann steht in ihrer Spalte `nein: ruht`. Mit `MARBLES_IPHONE=1` baut und prüft 
 | Rechnung ausstellen | `bill \(` | ja | ja | ja (`bill {`) | ja (`bill {`) |
 | Rechnung bezahlen, sofort oder über die Kette | `pay \(` | ja | ja | ja (`pay {`) | ja (`pay {`) |
 | Sagen, dass eine Zahlung auf den Empfänger wartet | `HELD` | ja (`? .held`) | ja (`store.paid(`) | ja (`words::paid`) | ja (`words::paid`) |
+| Sofort an eine Adresse zahlen, sonst mit Ansage aus dem Tresor | `send-now` | ja (`to.line`) | nein: ruht | ja | ja |
+| Vorher sagen, was geschieht, wenn der Empfänger nicht erreichbar ist | `OR_NOTHING` | ja (`to.about`) | nein: ruht | ja | ja |
+| Lieber gleich aus dem Tresor senden | `Lieber gleich` | ja | nein: ruht | ja | ja |
+| Zurückgekommene Zahlung aus dem Tresor senden | `order-send` | ja | nein: ruht | ja | ja |
+| Vorher sagen, was das kostet | `order-fee` | ja | nein: ruht (`OrderCard`) | ja | ja |
+| Nachfragen, wenn die Netzgebühr höher wäre als angezeigt | `FEE_NOW` | ja (`.feeNow`) | nein: ruht (`OrderCard`) | ja | ja |
+| Zurückgekommene Zahlung verwerfen, ungeklärte zur Kenntnis nehmen | `order-drop` | ja | nein: ruht (`OrderCard`) | ja | ja |
+| Geld an die eigene Adresse sofort empfangen, mit Schalter | `instant-receive` | ja | nein: ruht (`OrderCard`) | ja | ja |
+| Kurze Adresse für ältere Versionen | `RECEIVE_SHORT` | ja (`.receiveShort`) | nein: ruht | ja | ja |
+| Beim ersten Geld einmal fragen, ob Marble Run aufgeladen werden soll | `instant-later` | ja | nein: ruht (`OrderCard`) | ja | ja |
 | Neue Empfangsadresse | `address new` | ja | ja | ja | ja |
 | Viele Adressen auf einmal, für den eigenen Vermittler | `address list` | ja | nein: ruht | ja | ja |
 | Empfangen mit QR-Code | `RECEIVE` | ja (`Phrase.receive`) | ja (`Phrase.receive`) | ja | ja (`qr(`) |
 | QR-Code scannen | `DataScannerViewController` | nein: am Rechner kopiert man | ja | nein: am Rechner kopiert man | nein: am Rechner kopiert man |
 | Kontakte ansehen | `contacts` | ja | ja | ja | ja |
 | Kontakt speichern | `contact-add` | ja | ja | ja | Befehl |
-| Kontakt löschen | `contact-remove` | ja | ja | ja | Befehl |
+| Kontakt löschen (mit Name oder Adresse) | `contact-remove` | ja | ja | ja | Befehl |
 | Warnung vor der ersten Zahlung | `FIRST_PAYMENT` | ja (`Phrase.firstPayment`) | ja (`Phrase.firstPayment`) | ja | ja |
 | Zahlung beschleunigen | `speedup` | ja | ja | ja | ja |
 | Adressvorrat auffüllen | `wallet-refill` | ja | ja | ja | Befehl |

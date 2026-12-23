@@ -6,7 +6,7 @@
 //! vom Benutzer, die Adresse fürs Wechselgeld leiten wir selbst ab. Beschleunigt wird nur,
 //! was nachweislich schon einmal mit unserem Schlüssel unterschrieben wurde.
 
-use crate::book::{Book, STOCK};
+use crate::book::{Book, Form, Own, Row, STOCK};
 use crate::codec::Reader;
 use crate::channel::FINAL;
 use crate::coins::{Utxo, point_bytes, read_point};
@@ -15,13 +15,14 @@ use crate::conditions::update_in;
 use crate::contacts::{Contacts, Known};
 use crate::crypto::{Address, Hash};
 use crate::instant::moves;
+use crate::mailbox::Recipient;
 use crate::ledger::{format_amount, parse_amount};
 use crate::mempool::{MAX_TX_SIZE, Mempool, min_fee};
 use crate::params::{MAX_MONEY, Params};
 use crate::shared::{Account, Draft, accounts, save_accounts};
 use crate::types::{Header, INPUT_SIZE, OutPoint, Transaction, TxOutput};
 use crate::wallet::{Funds, Key, Wallet, WalletFile};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use zeroize::Zeroizing;
 
@@ -44,6 +45,9 @@ pub(crate) struct Purse {
     pub coins: Vec<(OutPoint, Utxo)>,
     /// Hierüber weiß die leichte Wallet nichts. Fehlt so ein Guthaben, heißt das nicht, dass es ausgegeben ist.
     pub unclear: Vec<OutPoint>,
+    /// Siehe `Funds::must` und `Funds::avoids`.
+    pub must: Option<OutPoint>,
+    pub avoid: HashSet<OutPoint>,
 }
 
 /// Wo ein fremdes Guthaben liegt: der Punkt, seine Adresse und ab welchem Block man es suchen muss.
@@ -61,7 +65,7 @@ impl Purse {
             return Err(UNSURE.into());
         }
         let coins = coin.map(|u| (*at, u)).into_iter().collect();
-        Ok(Purse { params: self.params.clone(), height: self.height, clock: self.clock, time: self.time, rate: self.rate, coins, unclear: vec![] })
+        Ok(Purse { params: self.params.clone(), height: self.height, clock: self.clock, time: self.time, rate: self.rate, coins, unclear: vec![], must: None, avoid: HashSet::new() })
     }
 }
 
@@ -83,6 +87,12 @@ impl Funds for Purse {
     }
     fn rate(&self) -> u64 {
         self.rate
+    }
+    fn must(&self) -> Option<OutPoint> {
+        self.must
+    }
+    fn avoids(&self, at: &OutPoint) -> bool {
+        self.avoid.contains(at)
     }
 }
 
@@ -211,12 +221,14 @@ pub(crate) fn read_tx(raw: &str) -> Result<Transaction, String> {
     read().ok_or("Zahlung unlesbar".into())
 }
 
-/// Siegel und Adressen aus `stock-more` und `stock-new`.
-pub(crate) fn read_stock(seal: &str, addresses: &[&str]) -> Result<(Hash, Vec<Address>), String> {
-    let bytes = |text: &str| hex::decode(text).ok();
-    let read = |a: &&str| Some(Address::from_bytes(bytes(a)?.try_into().ok()?));
-    let seal = bytes(seal).and_then(|b| b.try_into().ok()).map(Hash).ok_or("Siegel unlesbar")?;
-    Ok((seal, addresses.iter().map(read).collect::<Option<_>>().ok_or("Adressen unlesbar")?))
+pub(crate) fn read_seal(seal: &str) -> Result<Hash, String> {
+    hex::decode(seal).ok().and_then(|b| b.try_into().ok()).map(Hash).ok_or("Siegel unlesbar".into())
+}
+
+/// Adressen aus `stock-more` und `stock-new`.
+pub(crate) fn read_rows(rows: &[&str]) -> Result<Vec<Row>, String> {
+    let read = |row: &&str| Some(Row::from_bytes(&hex::decode(row).ok()?.try_into().ok()?));
+    rows.iter().map(read).collect::<Option<_>>().ok_or("Adressen unlesbar".into())
 }
 
 fn read_coins(text: &str, params: &Params) -> Option<Purse> {
@@ -232,7 +244,7 @@ fn read_coins(text: &str, params: &Params) -> Option<Purse> {
     };
     let (unclear, coins): (Vec<_>, Vec<_>) = lines.partition(|line| line.starts_with('?'));
     let unclear = read_points(&unclear.iter().map(|line| &line[1..]).collect::<Vec<_>>()).ok()?;
-    Some(Purse { params: params.clone(), height, clock, time, rate, coins: coins.into_iter().map(coin).collect::<Option<_>>()?, unclear })
+    Some(Purse { params: params.clone(), height, clock, time, rate, coins: coins.into_iter().map(coin).collect::<Option<_>>()?, unclear, must: None, avoid: HashSet::new() })
 }
 
 pub struct Signer<'a> {
@@ -286,11 +298,19 @@ impl Signer<'_> {
 
     pub(crate) fn coins(&mut self, line: &str) -> Result<Purse, String> {
         let text = self.ask(line)?;
-        read_coins(&text, self.params).ok_or("Die Node antwortet unverständlich. Läuft noch eine ältere Version?".into())
+        let mut purse = read_coins(&text, self.params).ok_or("Die Node antwortet unverständlich. Läuft noch eine ältere Version?")?;
+        if line.starts_with("funds") {
+            purse.avoid = moves::pledged(&self.dir.join("instant"));
+        }
+        Ok(purse)
     }
 
     fn address(&self, text: &str) -> Result<Address, String> {
-        Address::decode(text, self.params.address_prefix).ok_or("ungültige Adresse".into())
+        self.recipient(text).map(|to| to.address)
+    }
+
+    fn recipient(&self, text: &str) -> Result<Recipient, String> {
+        Recipient::decode(text, self.params.address_prefix).ok_or("ungültige Adresse".into())
     }
 
     fn open(&self, password: &str) -> Result<Wallet, String> {
@@ -303,33 +323,41 @@ impl Signer<'_> {
         Book::open(&self.dir.join("wallet.txt")).map_err(|e| e.to_string())
     }
 
-    /// Entsperrt und prüft, ob jemand Adressen ausgetauscht hat.
-    /// Füllt den Vorrat bei Bedarf auf, die Datei selbst schreibt die Node.
+    /// Prüft, ob jemand Adressen ausgetauscht hat, und ergänzt, was im Vorrat fehlt. Die Datei selbst schreibt die Node.
+    pub(crate) fn checked_book(&mut self, wallet: &Wallet) -> Result<Book, String> {
+        let mut book = self.book()?;
+        book.check_seal(wallet)?;
+        let is_low = book.is_low();
+        let rows = book.fill(wallet)?;
+        if !rows.is_empty() {
+            let told = self.ask(&stock_line("stock-more", &[book.seal()], &rows));
+            // Fehlen nur die langen Adressen, eilt es nicht: Eine Zahlung darf daran nicht scheitern.
+            if is_low {
+                told?;
+            }
+        }
+        Ok(book)
+    }
+
+    /// Entsperrt und prüft das Adressbuch.
     pub(crate) fn unlock(&mut self, password: &str) -> Result<(Wallet, Book), String> {
         let wallet = self.open(password)?;
-        let mut book = self.book()?;
-        book.check_seal(&wallet)?;
-        if book.is_low() {
-            let before = book.len();
-            book.extend(&wallet, STOCK - book.left());
-            let more: Vec<_> = book.addresses().skip(before).map(|(_, a)| a).collect();
-            self.ask(&stock_line("stock-more", &book.seal(), &more))?;
-        }
+        let book = self.checked_book(&wallet)?;
         Ok((wallet, book))
     }
 
     fn send(&mut self, key: Key, to: &str, amount: &str, most: u64, password: &str) -> Result<String, String> {
-        let to = self.address(to)?;
+        let to = self.recipient(to)?;
         let amount = parse_amount(amount).ok_or("ungültiger Betrag")?;
+        let contacts = Contacts::open(self.dir, self.params.address_prefix)?;
+        let name = contacts.name_of(&to)?.map(String::from);
         let (wallet, book) = self.unlock(password)?;
-        let contacts = Contacts::open(self.dir.join("contacts.txt"), self.params.address_prefix)?;
-        let name = contacts.list().find(|(_, a)| **a == to).map(|(name, _)| name.to_string());
         let mut known = Known::open(self.dir)?;
         let first = match &name {
             Some(name) => known.check(&wallet, name, &to)?,
             None => false,
         };
-        let tx = self.prepare(&wallet, &book, key, to, amount, most)?;
+        let tx = self.prepare(&wallet, &book, key, to.address, amount, most)?;
         let mut reply = self.submit(&tx)?;
         if let Some(name) = name.filter(|_| first) {
             // Nur ein Merkzettel: Ist er nicht zu schreiben, ist trotzdem bezahlt.
@@ -341,19 +369,39 @@ impl Signer<'_> {
 
     /// Unterschreibt eine Zahlung, ohne sie zu verschicken. `most`: höchstes Gebot.
     pub(crate) fn prepare(&mut self, wallet: &Wallet, book: &Book, key: Key, to: Address, amount: u64, most: u64) -> Result<Transaction, String> {
+        let purse = self.coins("funds")?;
+        self.prepare_from(purse, wallet, book, key, to, amount, most)
+    }
+
+    /// Dasselbe, aber die Zahlung gibt auf jeden Fall das Guthaben `must` aus. Dazu ihre Gebühr.
+    pub(crate) fn prepare_with(&mut self, must: OutPoint, wallet: &Wallet, book: &Book, to: Address, amount: u64) -> Result<(Transaction, u64), String> {
         let mut purse = self.coins("funds")?;
+        // `funds` nennt bei sehr vielen Guthaben nur die größten.
+        if purse.utxo(&must).is_none() {
+            purse.coins.extend(self.utxos(&[must])?.coins);
+        }
+        purse.must = Some(must);
+        let worth: HashMap<_, _> = purse.coins.iter().map(|(at, u)| (*at, u.output.amount)).collect();
+        let tx = self.prepare_from(purse, wallet, book, Key::Everyday, to, amount, u64::MAX)?;
+        let paid: u64 = tx.inputs.iter().filter_map(|at| worth.get(at)).sum();
+        let fee = paid.saturating_sub(tx.outputs.iter().map(|o| o.amount).sum());
+        Ok((tx, fee))
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn prepare_from(&mut self, mut purse: Purse, wallet: &Wallet, book: &Book, key: Key, to: Address, amount: u64, most: u64) -> Result<Transaction, String> {
         purse.rate = purse.rate.min(most);
         let change = self.change(book)?;
         wallet.pay_from(key, &purse, &Mempool::default(), book.addresses(), change, to, amount)
     }
 
-    pub(crate) fn change(&mut self, book: &Book) -> Result<u32, String> {
-        let change = self.ask("change")?.parse().map_err(|_| "Die Node nennt keine Adresse fürs Wechselgeld")?;
+    pub(crate) fn change(&mut self, book: &Book) -> Result<Own, String> {
+        let change: u32 = self.ask("change")?.parse().map_err(|_| "Die Node nennt keine Adresse fürs Wechselgeld")?;
         // Weiter hinten sucht nach einer Wiederherstellung niemand mehr.
         if change as usize >= book.len() {
             return Err("Die Node nennt eine unbekannte Adresse fürs Wechselgeld".into());
         }
-        Ok(change)
+        Ok(Own::short(change))
     }
 
     pub(crate) fn submit(&mut self, tx: &Transaction) -> Result<String, String> {
@@ -404,8 +452,8 @@ impl Signer<'_> {
         if !checked.known {
             return Err(UNCLEAR.into());
         }
-        // Wechselgeld geht immer an die jüngste eigene Adresse.
-        let own = |o: &TxOutput| book.find(&o.to);
+        // Wechselgeld geht immer an die jüngste eigene kurze Adresse.
+        let own = |o: &TxOutput| book.find(&o.to).filter(|own| own.form == Form::Short);
         let change = (0..tx.outputs.len()).filter(|i| own(&tx.outputs[*i]).is_some()).max_by_key(|i| own(&tx.outputs[*i]));
         let change = change.ok_or("Ohne Wechselgeld lässt sich die Gebühr nicht erhöhen")?;
         let faster = wallet.speed_up(&purse, &tx, &owners, change, checked.fee)?;
@@ -419,8 +467,8 @@ impl Signer<'_> {
         let mut all = vec![];
         let mut count = self.book().map_or(0, |b| b.len()).max(STOCK) + STOCK;
         loop {
-            all.extend((all.len() as u32..count as u32).map(|i| wallet.address_at(i)));
-            let reply = self.ask(&stock_line("stock-new", &wallet.seal(&all), &all))?;
+            all.extend(wallet.rows(all.len() as u32..count as u32));
+            let reply = self.ask(&stock_line("stock-new", &[wallet.seal_rows(&all), wallet.seal_old(&all)], &all))?;
             if reply != "low" {
                 return Ok(reply);
             }
@@ -495,9 +543,10 @@ fn describe(chain: &impl Funds, accounts: &[Account], draft: &Draft) -> Result<S
     Ok(text + &format!("Unterschriften: {} von {}", draft.signatures(), draft.account().required))
 }
 
-fn stock_line(command: &str, seal: &Hash, addresses: &[Address]) -> String {
-    let all: String = addresses.iter().map(|a| format!(" {}", hex::encode(a.to_bytes()))).collect();
-    format!("{command} {seal}{all}")
+fn stock_line(command: &str, seals: &[Hash], rows: &[Row]) -> String {
+    let seals: String = seals.iter().map(|s| format!(" {s}")).collect();
+    let rows: String = rows.iter().map(|r| format!(" {}", hex::encode(r.to_bytes()))).collect();
+    format!("{command}{seals}{rows}")
 }
 
 /// Bestätigung für den Benutzer.

@@ -39,7 +39,7 @@ Wallet:
   send ADRESSE BETRAG     bezahlen, z. B. 1,5
   contacts                Adressbuch zeigen
   contact-add ADRESSE NAME   Adresse unter einem Namen speichern
-  contact-remove NAME     aus dem Adressbuch löschen
+  contact-remove NAME     aus dem Adressbuch löschen, auch mit ADRESSE statt NAME
   waiting                 Zahlungen, die noch in keinem Block stehen
   speedup KENNUNG         wartende Zahlung mit höherer Gebühr beschleunigen
   rescue ADRESSE BETRAG   NUR IM NOTFALL: mit dem Ersatzschlüssel bezahlen

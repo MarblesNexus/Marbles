@@ -141,11 +141,29 @@ Gastgeber ist, wer mit `--host` läuft.
 
 - **Alles oder nichts:** Jede Station sperrt den Betrag mit demselben Hash. Erst der Geheimcode des
   Empfängers löst ihn ein, rückwärts durch alle Stationen. Kein Gastgeber kann das Geld behalten.
-- **Kosten:** je Gastgeber 0,05 Prozent, höchstens 0,05 Marbles, und höchstens vier hintereinander.
+- **Kosten:** je Gastgeber 0,05 Prozent, höchstens 0,005 Marbles, und höchstens vier hintereinander.
 - **Antwortet jemand nicht,** entscheidet die Kette. Geprüft sind ein und zwei schweigende Gastgeber
   hintereinander und Abstürze mitten im Weiterreichen.
 - **Was ein Gastgeber sieht:** Betrag, den Gastgeber des Empfängers und eine Zufallszahl. Der des Empfängers erfährt
   außerdem, dass sein Kunde eine Rechnung geschrieben hat, aber nicht, über wie viel oder für wen.
+
+## Eine Adresse bezahlen
+
+Eine Rechnung braucht zuerst den Empfänger: Seine Wallet denkt sich den Geheimcode aus. Seit 0.8.0 geht es auch ohne sie sofort,
+wenn beide einen Kanal **beim selben Gastgeber** haben. Alles andere an eine Adresse geht über die Kette. Ausführlich und mit
+allen Regeln auf Englisch: [MARBLE-RUN.md](MARBLE-RUN.md#paying-an-address). Code: `src/mailbox.rs`, `src/instant/cards.rs`,
+`src/instant/direct.rs`.
+
+- **Postfach:** In jeder neuen Adresse steckt der Fingerabdruck eines öffentlichen Schlüssels für ML-KEM-768. Den Schlüssel selbst hebt der
+  Gastgeber des Empfängers auf, der Zahlende prüft ihn an der Adresse. Ein fremdes Postfach lässt sich so nicht anhängen.
+- **Der Zahlende vergisst den Code:** Seine Wallet verschließt ein frisches Geheimnis mit diesem Schlüssel und behält nur den Hash des Codes. Ausrechnen
+  kann ihn danach nur der Empfänger. Betrag und Adresse stecken mit darin, der Gastgeber kann beides nicht ändern.
+- **Nie beides:** Ist der Empfänger nicht erreichbar, kommt das Geld aus dem Tresor, mit Ansage. War der Betrag schon gesperrt, geschieht
+  das nur mit einem Beleg, dass er zurück ist. Eine abgelaufene Zeit oder eine getrennte Leitung ist keiner.
+- **Schweigt jemand mitten in der Zahlung,** hängt der Betrag fest: beim Gastgeber gut zwölf Tage, rund neun, wenn man den Kanal in den ersten sechs Tagen selbst
+  schließt, beim Empfänger rund sechs. Bei vollen Blöcken dauert es länger. Behalten kann ihn keiner von beiden.
+- **Was der Gastgeber mehr sieht:** Er erkennt, dass mehrere Zahlungen an dieselbe Adresse gehen, und eine öffentliche kann er seinem Kunden
+  zuordnen. Deshalb für jeden Kontakt eine eigene.
 
 ## Öffentliche Gastgeber
 

@@ -364,7 +364,7 @@ impl Light {
         }
         let genesis = Block::genesis(&config.params).header.id();
         let path = config.dir.join("light.dat");
-        let memory = match std::fs::read(&path) {
+        let mut memory = match std::fs::read(&path) {
             Ok(data) => Memory::read(&data, &genesis).map_err(|_| format!("{} beschädigt", path.display()))?,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Memory::default(),
             Err(e) => return Err(format!("{}: {e}", path.display())),
@@ -372,6 +372,8 @@ impl Light {
         // Fehlt die Datei oder ist sie beschädigt, suchen wir neu.
         let known = std::fs::read(config.dir.join(SPOTS)).ok().and_then(|data| spots::decode(&data, &genesis));
         let trail = Trail::new(known.unwrap_or_default());
+        // Fehlt die neue Datei, ist der Zähler der alten vielleicht stehen geblieben.
+        memory.searched &= book.has_long();
         Ok(Light {
             news: News::open(&config.params, &config.dir),
             config,
@@ -406,7 +408,7 @@ impl Light {
             let mut file = File::create(&tmp)?;
             file.write_all(data)?;
             file.sync_all()?;
-            std::fs::rename(&tmp, &path)
+            contacts::move_over(&tmp, &path)
         };
         write().map_err(|e| format!("{}: {e}", path.display()))
     }
@@ -781,7 +783,7 @@ impl Light {
             let wanted: Vec<_> = self
                 .book
                 .addresses()
-                .filter(|(i, _)| !self.memory.searched || *i < self.book.next() + AHEAD)
+                .filter(|(own, _)| !self.memory.searched || own.index < self.book.next() + AHEAD)
                 .map(|(_, a)| a)
                 .collect();
             let followed = self.trail.addresses();
@@ -915,7 +917,7 @@ impl Light {
     fn adopt(&mut self, checker: &mut Checker<Remote>, claim: &mut Claim, found: Vec<(OutPoint, Utxo)>) -> Result<(), String> {
         let mut used: Vec<_> = found.iter().filter_map(|(_, u)| self.book.find(&u.output.to)).collect();
         used.sort_unstable();
-        used.into_iter().for_each(|i| self.book.seen(i));
+        used.into_iter().for_each(|own| self.book.seen(own.index));
         self.book.save().map_err(|e| e.to_string())?;
         self.memory.adopt(&claim.tip, claim.work, found, &self.book);
         self.memory.set_time(claim.tip.height, claim.tip.time);
@@ -1046,7 +1048,7 @@ impl Light {
         let (waiting, done): (Vec<_>, Vec<_>) = m.lines(&self.book, &self.config.params).into_iter().partition(|l| l.height == 0);
         lines.extend(waiting.iter().map(|l| format!("wait {} {} {} {} {}", l.kind, l.amount, l.fee, l.txid, judge.standing(l.kind, 0))));
         lines.extend(crate::activity::tell(&done, &judge));
-        lines.extend(contacts::unpaid(&self.config.dir, self.config.params.address_prefix)?.iter().map(|a| format!("unpaid {}", self.show(a))));
+        lines.extend(contacts::unpaid(&self.config.dir, self.config.params.address_prefix)?.iter().map(|to| format!("unpaid {}", to.encode(self.config.params.address_prefix))));
         let tor = self.config.tor.as_ref().map(|t| t.view(false)).unwrap_or_default();
         Ok(lines.join("\n") + &tor)
     }
@@ -1127,19 +1129,25 @@ impl Light {
         Ok(format!("{}\n{text}{unsaved}", signer::sent(&tx.txid(), checked.fee)))
     }
 
-    /// Neuer Adressvorrat von `signer`, siehe `Ledger::stock`.
-    fn stock(&mut self, seal: &str, addresses: &[&str], more: bool) -> Result<String, String> {
-        let (seal, addresses) = signer::read_stock(seal, addresses)?;
-        if more {
-            return self.book.append(&addresses, seal).map(|()| String::new());
-        }
-        if addresses.first() != self.book.addresses().next().map(|(_, a)| a).as_ref() {
+    /// Mehr Adressen von `signer`, siehe `Book::fill`.
+    fn stock_more(&mut self, seal: &str, rows: &[&str]) -> Result<String, String> {
+        let had_long = self.book.has_long();
+        self.book.adopt(&signer::read_rows(rows)?, signer::read_seal(seal)?)?;
+        // Nach langen Adressen hat noch niemand gesucht.
+        self.memory.searched &= had_long;
+        Ok(String::new())
+    }
+
+    /// Ganz neuer Adressvorrat von `signer`.
+    fn stock_new(&mut self, seals: [&str; 2], rows: &[&str]) -> Result<String, String> {
+        let ([seal, old_seal], rows) = ([signer::read_seal(seals[0])?, signer::read_seal(seals[1])?], signer::read_rows(rows)?);
+        if rows.first().and_then(|r| self.book.find(&r.short)) != Some(MINING) {
             return Err("Die Adressen gehören zu einer anderen Wallet".into());
         }
         let next = self.book.next();
-        self.book = Book::with_stock(&self.config.dir.join("wallet.txt"), addresses, seal).ok_or("Adressen unbrauchbar")?;
+        self.book = Book::with_stock(&self.config.dir.join("wallet.txt"), &rows, seal).ok_or("Adressen unbrauchbar")?;
         self.book.skip_to(next);
-        self.book.save().map_err(|e| e.to_string())?;
+        self.book.save_both(old_seal).map_err(|e| e.to_string())?;
         self.memory.searched = false;
         self.sync()?;
         Ok(if self.book.is_low() { "low".into() } else { self.balance() })
@@ -1169,8 +1177,8 @@ impl Light {
             ["change"] => self.change(),
             ["pending", id] => self.pending(id),
             ["submit" | "insist", raw] => self.submit(raw),
-            ["stock-more", seal, addresses @ ..] => self.stock(seal, addresses, true),
-            ["stock-new", seal, addresses @ ..] => self.stock(seal, addresses, false),
+            ["stock-more", seal, rows @ ..] => self.stock_more(seal, rows),
+            ["stock-new", seal, old, rows @ ..] => self.stock_new([seal, old], rows),
             words if let Some(reply) = self.config.tor.as_ref().and_then(|t| t.command(words)) => reply,
             _ => return contacts::command(&self.config.dir, self.config.params.address_prefix, words),
         })

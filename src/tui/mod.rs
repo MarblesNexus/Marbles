@@ -6,7 +6,7 @@
 mod draw;
 mod scene;
 
-use crate::crypto::Address;
+use crate::mailbox::Recipient;
 use crate::dial::Links;
 use crate::ledger::now;
 use crate::miner::Mode;
@@ -137,6 +137,22 @@ struct SendForm {
     bill: bool,
     /// Was `Desk` zum Weg sagt: die Gebühr, wenn es sofort geht, sonst `chain` oder `collect`.
     way: String,
+    /// Mit einer Rechnung ginge es sofort.
+    faster: bool,
+    /// Geht es an eine Adresse sofort: Wie käme es sonst an? `None`: gar nicht.
+    vault: Option<String>,
+    /// Kennung dieser einen Zahlung, wenn es sofort geht. Der Kern bezahlt sie nur einmal.
+    tag: String,
+    /// So viel Netzgebühr steht da. Ist sie noch nicht bekannt, fragt der Kern nach, bevor er etwas aus dem Tresor schickt.
+    most: u64,
+    /// Der Kern nannte eben eine höhere. Der nächste Druck stimmt ihr zu.
+    raised: bool,
+    /// Dorthin ist noch eine Zahlung offen.
+    again: bool,
+    /// Ohne Passwort ging es eben nicht.
+    asks: bool,
+    /// Es wurde schon einmal gesendet. Ein zweiter Weg daneben könnte zweimal zahlen.
+    tried: bool,
 }
 
 /// Wofür das kleine Fenster gerade etwas wissen will.
@@ -150,6 +166,8 @@ enum Prompt {
     Move { down: bool },
     /// Betrag für eine Rechnung.
     Request,
+    /// Passwort für diese zurückgekommene Zahlung, und so viel Netzgebühr steht da.
+    Order(String, u64),
 }
 
 /// Sofortzahlungen, siehe `Desk`.
@@ -157,6 +175,8 @@ enum Prompt {
 struct Quick {
     state: String,
     balance: u64,
+    /// So viel lässt sich gerade empfangen.
+    room: u64,
     free: u64,
 }
 
@@ -173,7 +193,8 @@ struct Run {
     most: u64,
     says: String,
     road: String,
-    note: Option<String>,
+    /// Name und Satz.
+    note: Option<(String, String)>,
 }
 
 impl Run {
@@ -185,14 +206,38 @@ impl Run {
 impl SendForm {
     fn new() -> Self {
         let fields = [Field::default(), Field::default(), Field::secret()];
-        SendForm { fields, focus: 0, step: SendStep::Edit, amount: 0, name: None, bill: false, way: String::new() }
+        SendForm { fields, focus: 0, step: SendStep::Edit, amount: 0, name: None, bill: false, way: String::new(), faster: false, vault: None, tag: String::new(), most: 0, raised: false, again: false, asks: false, tried: false }
     }
 }
 
 impl SendForm {
     /// Geht es sofort und ohne Passwort?
     fn is_free(&self, free: u64) -> bool {
-        self.bill && self.way.parse::<u64>().is_ok() && self.amount <= free
+        self.is_instant() && !self.asks && self.amount <= free
+    }
+
+    fn is_instant(&self) -> bool {
+        self.way.parse::<u64>().is_ok()
+    }
+
+    /// Was nach `check-pay` für eine Adresse dasteht.
+    fn read(&mut self, answer: &str) {
+        let words: Vec<_> = answer.split(' ').skip(2).collect();
+        self.way = words.first().unwrap_or(&"").to_string();
+        self.vault = words.iter().find_map(|w| w.strip_prefix("vault:")).map(String::from);
+        self.raised = false;
+        self.tag = words.iter().find_map(|w| w.strip_prefix("tag:")).unwrap_or_default().into();
+        self.most = self.vault.as_ref().and_then(|way| way.split_once(':')?.1.parse().ok()).unwrap_or(0);
+        (self.faster, self.again, self.asks, self.tried) = (words.contains(&"bill"), words.contains(&"again"), false, false);
+    }
+
+    fn line(&self) -> String {
+        let (to, amount) = (self.fields[0].text.trim(), plain(self.amount));
+        match () {
+            () if self.bill => format!("pay {to}"),
+            () if self.is_instant() => format!("send-now {} {to} {amount} {} {}", self.tag, if self.again { "again" } else { "once" }, self.most),
+            () => format!("send {to} {amount}"),
+        }
     }
 }
 
@@ -233,6 +278,12 @@ struct View {
     peers: usize,
     balance: [u64; 3],
     receive: String,
+    /// Kommt an `receive` Geld sofort an, steht hier ihre kurze Form.
+    short: Option<String>,
+    /// Soll es sofort ankommen? `None`: Das ist hier nicht zu wählen.
+    reach: Option<bool>,
+    /// Zahlungen, bei denen der Nutzer etwas entscheiden kann: Kennung, Zustand und Satz.
+    orders: Vec<[String; 3]>,
     /// Adressen aus dem Adressbuch, an die noch nie etwas ging.
     unpaid: Vec<String>,
     entries: Vec<Entry>,
@@ -269,18 +320,21 @@ impl View {
                 "chain" => (v.height, v.tip_time) = (n(1), n(2)),
                 "balance" => v.balance = [n(1), n(2), n(3)],
                 "receive" => v.receive = s(1),
+                "short" => v.short = Some(s(1)),
+                "reach" => v.reach = Some(parts.get(1) == Some(&"on")),
+                "order" => v.orders.push([s(1), s(2), parts.get(3..).unwrap_or_default().join(" ")]),
                 "mined" => v.mined = Mined::parse(line),
                 "unpaid" => v.unpaid.push(s(1)),
                 "peers" => v.peers = n(1) as usize,
                 "mining" => (v.threads, v.rate) = (n(1) as usize, n(2)),
-                "instant" => v.quick = Quick { state: s(1), balance: n(2), free: n(6) },
+                "instant" => v.quick = Quick { state: s(1), balance: n(2), room: n(5), free: n(6) },
                 "run" => {
                     let done = 100 - (100 * n(5) / n(6).max(1)).min(100) as usize;
                     v.run = Run { vault: n(1), inside: n(2), moving: n(3), down: s(4) == "down", done, auto: n(7) == 1, most: n(9), ..Run::default() };
                 }
                 "says" => v.run.says = parts[1..].join(" "),
                 "road" => v.run.road = parts[1..].join(" "),
-                "note" => v.run.note = Some(parts.get(3..).unwrap_or_default().join(" ")),
+                "note" => v.run.note = Some((s(1), parts.get(3..).unwrap_or_default().join(" "))),
                 "hint" => v.hints.extend(Hint::parse(line.split_once(' ').unwrap_or_default().1)),
                 "tor" => v.hidden = Some(matches!(s(1).as_str(), "on" | "failed")),
                 "wait" => v.entries.push(Entry { kind: s(1), block: None, amount: n(2), fee: n(3), txid: s(4), state: state(5) }),
@@ -317,6 +371,8 @@ pub struct App {
     contacts: Vec<(String, String)>,
     /// Ausgewählte Zeile im Verlauf.
     selected: usize,
+    /// Zeigt unter „Empfangen“ die kurze Adresse statt der für sofort.
+    wants_short: bool,
     prompt: Option<(Prompt, Field)>,
     /// Nach dem Passwort für Sofortzahlungen fragen wir von selbst nur einmal.
     has_asked: bool,
@@ -362,6 +418,7 @@ impl App {
             contacts: vec![],
             selected: 0,
             prompt: None,
+            wants_short: false,
             has_asked: false,
             bill: None,
             desk,
@@ -669,6 +726,9 @@ impl App {
         if let (Tab::Send, KeyCode::F(2), Some(hidden)) = (self.tab, code, self.view.hidden) {
             return self.switch(if hidden { "tor-off" } else { "tor-on" });
         }
+        if let (Tab::Receive, KeyCode::F(2), Some(on)) = (self.tab, code, self.view.reach) {
+            return self.switch(if on { "instant-receive off" } else { "instant-receive on" });
+        }
         if self.tab == Tab::Send && self.send_key(code) {
             return;
         }
@@ -680,9 +740,12 @@ impl App {
             KeyCode::Esc => self.tab = Tab::Overview,
             KeyCode::Char('u') if self.can_update() => self.update(),
             KeyCode::Char('d') if self.view.hints.iter().any(|h| h.name == "tor") => self.switch("tor-open"),
-            KeyCode::Char(c @ ('i' | 'o' | 'p' | 'v')) if draw::moves(self).iter().any(|(key, _)| key.starts_with(c)) => match c {
+            KeyCode::Char(c @ ('i' | 'o' | 'p' | 'v' | 't' | 'w')) if draw::moves(self).iter().any(|(key, _)| key.starts_with(c)) => match c {
                 'i' => self.prompt = Some((Prompt::Instant("unlock".into()), Field::secret())),
+                'v' if self.view.run.note.as_ref().is_some_and(|(name, _)| name == "offer") => self.switch("instant-later"),
                 'v' => self.switch("instant-noted"),
+                't' => self.ask_order(),
+                'w' => self.switch(&format!("order-drop {}", self.view.orders[0][0])),
                 _ => self.prompt = Some((Prompt::Move { down: c == 'p' }, Field::default())),
             },
             KeyCode::Char('r') if self.tab == Tab::Receive && self.view.quick.state == "ready" => {
@@ -695,9 +758,10 @@ impl App {
             KeyCode::Char(c @ '1'..='5') => self.tab = TABS[c as usize - '1' as usize].0,
             KeyCode::Char('e') => self.tab = Tab::Receive,
             KeyCode::Char('s') => self.tab = Tab::Send,
+            KeyCode::Char('k') if self.tab == Tab::Receive && self.view.short.is_some() => self.wants_short = !self.wants_short,
             KeyCode::Char('c') if self.tab == Tab::Receive => {
-                let bill = self.bill.as_ref().map(|(_, code)| code);
-                let done = copy(bill.unwrap_or(&self.view.receive));
+                let bill = self.bill.as_ref().map(|(_, code)| code.as_str());
+                let done = copy(bill.unwrap_or(self.shown_address()));
                 let text = if bill.is_some() { tr("Rechnung kopiert") } else { tr("Adresse kopiert") };
                 self.report(done.map(|()| text.into()));
             }
@@ -740,6 +804,14 @@ impl App {
                 let result = self.with_password(&format!("speedup {txid}"), &field.text);
                 self.report(result.map(|_| tr(words::SPED_UP).into()));
             }
+            Prompt::Order(id, most) => match reply("send", self.with_password(&format!("order-send {id} {most}"), &field.text)) {
+                Ok(done) if let Some(fee) = raised(&done) => {
+                    self.say(Tone::Bad, words::fill(words::FEE_NOW, &[&words::money(fee)]));
+                    self.prompt = Some((Prompt::Order(id, fee), Field::secret()));
+                }
+                Ok(done) => self.tell(words::sent(&done)),
+                Err(e) => self.say(Tone::Bad, e),
+            },
             Prompt::Instant(line) => {
                 if let Err(e) = self.with_password(&line, &field.text) {
                     self.say(Tone::Bad, e);
@@ -770,6 +842,24 @@ impl App {
             },
         }
         self.refresh();
+    }
+
+    /// Eine zurückgekommene Zahlung aus dem Tresor senden: Vorher steht da, was das kostet.
+    fn ask_order(&mut self) {
+        let id = self.view.orders[0][0].clone();
+        match self.command(&format!("order-fee {id}")) {
+            Ok(fee) => self.prompt = Some((Prompt::Order(id, fee.parse().unwrap_or(0)), Field::secret())),
+            Err(e) => self.say(Tone::Bad, e),
+        }
+    }
+
+    fn tell(&mut self, (text, good): (String, bool)) {
+        self.say(if good { Tone::Good } else { Tone::Bad }, text);
+    }
+
+    /// Die Adresse unter „Empfangen“, lang oder auf Wunsch kurz.
+    fn shown_address(&self) -> &str {
+        self.view.short.as_ref().filter(|_| self.wants_short).unwrap_or(&self.view.receive)
     }
 
     fn mining_key(&mut self, code: KeyCode) {
@@ -823,11 +913,20 @@ impl App {
         match reply("send", answer).as_deref() {
             // Nichts ist bezahlt. Mit Passwort geht es über die Kette.
             Ok("password") => {
-                self.form.way = USE_CHAIN.into();
+                // Eine Adresse behält ihren Befehl: Nur so bleibt es ein und derselbe Auftrag.
+                self.form.asks = true;
+                if self.form.bill {
+                    self.form.way = USE_CHAIN.into();
+                }
                 self.say(Tone::Bad, tr(words::NOT_INSTANT));
             }
+            Ok(done) if let Some(fee) = raised(done) => {
+                // Der ganze Satz steht im Fenster, unten wäre er abgeschnitten.
+                (self.form.asks, self.form.raised, self.form.most) = (true, true, fee);
+                self.note = None;
+            }
             Ok(done) => {
-                self.say(Tone::Good, tr(words::paid(done)));
+                self.tell(if self.form.bill { (tr(words::paid(done)).into(), true) } else { words::sent(done) });
                 self.form = SendForm::new();
                 self.tab = Tab::History;
                 self.selected = 0;
@@ -855,7 +954,8 @@ impl App {
                         let words: Vec<_> = text.split(' ').collect();
                         let amount = words.get(1).and_then(|w| w.parse().ok()).unwrap_or(0);
                         let form = &mut self.form;
-                        (form.bill, form.amount, form.way) = (true, amount, words.last().unwrap_or(&"").to_string());
+                        (form.bill, form.amount, form.way, form.faster) = (true, amount, words.last().unwrap_or(&"").to_string(), false);
+                        (form.vault, form.again, form.asks) = (None, false, false);
                         (form.step, form.focus) = (SendStep::Confirm, 2);
                     }
                     Err(e) => self.say(Tone::Bad, e),
@@ -872,7 +972,7 @@ impl App {
                     name
                 });
                 let amount = words::typed_amount(&form.fields[1].text);
-                if Address::decode(&to, prefix).is_none() {
+                if Recipient::decode(&to, prefix).is_none() {
                     form.focus = 0;
                     self.say(Tone::Bad, tr("Diese Adresse ist nicht gültig, und im Adressbuch steht sie auch nicht"));
                 } else {
@@ -881,7 +981,7 @@ impl App {
                         Err(why) => self.say(Tone::Bad, why),
                         Ok((amount, answer)) => {
                             let form = &mut self.form;
-                            form.way = answer.split(' ').next_back().unwrap_or_default().into();
+                            form.read(&answer);
                             form.amount = amount;
                             form.fields[0].text = to.into();
                             form.name = name;
@@ -895,10 +995,12 @@ impl App {
                 form.focus = usize::from(!form.bill);
                 (form.step, form.bill) = (SendStep::Edit, false);
             }
+            // Lieber gleich aus dem Tresor.
+            (SendStep::Confirm, KeyCode::F(3)) if form.vault.is_some() && !form.tried => form.way = form.vault.take().unwrap_or_default(),
             (SendStep::Confirm, KeyCode::Enter) => {
-                let to = form.fields[0].text.trim();
-                let line = if form.bill { format!("pay {to}") } else { format!("send {to} {}", plain(form.amount)) };
+                let line = form.line();
                 let password = std::mem::take(&mut form.fields[2].text);
+                form.tried |= form.is_free(self.view.quick.free) || !password.is_empty();
                 if form.is_free(self.view.quick.free) && password.is_empty() {
                     self.send(line.into());
                 } else if password.is_empty() {
@@ -920,6 +1022,11 @@ impl Screen {
     fn password(words: Option<Zeroizing<String>>) -> Self {
         Screen::Password { words, fields: [Field::secret(), Field::secret()], focus: 0 }
     }
+}
+
+/// Der Kern sandte nichts, weil die Netzgebühr höher wäre als angezeigt. So hoch ist sie jetzt.
+fn raised(answer: &str) -> Option<u64> {
+    answer.strip_prefix("fee ")?.parse().ok()
 }
 
 /// Exakter Betrag für Befehle.

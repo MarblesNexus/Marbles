@@ -253,6 +253,7 @@ struct Overview: View {
         let v = store.view
         Page(title: tr("Übersicht")) {
             Warnings(store: store)
+            ForEach(v.orders) { OrderCard(store: store, order: $0) }
             if let note = v.run.note { RunNote(store: store, note: note) }
             Card {
                 VStack(alignment: .leading, spacing: 18) {
@@ -452,7 +453,34 @@ private struct ShiftPanel: View {
     }
 }
 
-/// Ein Hinweis zu Marble Run: umgestiegen, zu viel, nicht erreichbar oder gescheitert.
+/// Eine Zahlung an eine Adresse, die nicht einfach ankam. Was daraus wird, entscheidet der Nutzer.
+private struct OrderCard: View {
+    let store: Store
+    let order: Order
+    /// Was das Senden kostet. Steht es fest, geht das Fenster auf.
+    @State private var fee: UInt64?
+
+    var body: some View {
+        Card {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(order.text).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    if order.state != .unclear { Button(tr("Aus dem Tresor senden")) { Task { fee = await store.attempt("order-fee \(order.id)").flatMap(UInt64.init) } } }
+                    if order.state != .stuck {
+                        Button(order.state == .back ? tr("Verwerfen") : tr("Verstanden")) { Task { await store.drop(order) } }
+                    }
+                }
+                .controlSize(.large).fixedSize()
+            }
+        }
+        .sheet(isPresented: Binding(get: { fee != nil }, set: { if !$0 { fee = nil } })) {
+            PasswordSheet(store: store, title: tr("Aus dem Tresor senden"), text: order.text + "\n\n" + Phrase.resend.text(Money.text(fee ?? 0)), action: tr("Jetzt senden"),
+                          line: "order-send \(order.id)", most: fee ?? 0) { store.sent($0) }
+        }
+    }
+}
+
+/// Ein Hinweis zu Marble Run: aufladen, zu viel, nicht erreichbar oder gescheitert.
 private struct RunNote: View {
     let store: Store
     let note: Run.Note
@@ -462,7 +490,9 @@ private struct RunNote: View {
             VStack(alignment: .leading, spacing: 10) {
                 Text(note.text).fixedSize(horizontal: false, vertical: true)
                 HStack {
-                    if note.units > 0 { Button(tr("In den Tresor holen")) { store.shift = .init(isDown: true, units: note.units) } }
+                    if note.units > 0 {
+                        Button(note.name == "offer" ? tr("Aufladen") : tr("In den Tresor holen")) { store.shift = .init(isDown: note.name != "offer", units: note.units) }
+                    }
                     Button(done) { Task { await store.noted() } }
                 }
                 .controlSize(.large).fixedSize()
@@ -474,6 +504,7 @@ private struct RunNote: View {
         switch note.name {
         case "much": tr("So lassen")
         case "away": tr("Noch warten")
+        case "offer": tr("Nicht jetzt")
         default: tr("Verstanden")
         }
     }
@@ -543,9 +574,9 @@ private struct Row: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(name).fontWeight(.medium)
                 if let time = entry.time {
-                    (Text(time, format: .relative(presentation: .named)) + Text(entry.txid.hasPrefix("quick-") ? " · Marble Run" : "")).font(.caption).foregroundStyle(.secondary)
+                    (Text(time, format: .relative(presentation: .named)) + Text(entry.isQuick ? " · Marble Run" : "")).font(.caption).foregroundStyle(.secondary)
                 } else {
-                    Text(entry.isHeld ? tr("wartet auf den Empfänger") : tr("wartet auf den nächsten Block")).font(.caption).foregroundStyle(.secondary)
+                    Text(entry.waitsFor).font(.caption).foregroundStyle(.secondary)
                 }
             }
             Spacer()
@@ -599,9 +630,12 @@ struct Receive: View {
 
     var body: some View {
         let bill = store.bill
-        let code = bill?.code ?? store.view.address
+        let short = bill == nil ? store.view.short : nil
+        let isNow = short != nil && !store.wantsShort
+        let code = bill?.code ?? (isNow ? nil : short) ?? store.view.address
+        let about = bill != nil ? Phrase.bill.text : isNow ? Phrase.receiveNow.text(Money.text(store.view.instant.room, short: true)) : (short == nil ? Phrase.receive : .receiveShort).text
         Page(title: tr("Empfangen")) {
-            Text(bill == nil ? Phrase.receive.text : Phrase.bill.text).foregroundStyle(.secondary)
+            Text(about).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             Card {
                 VStack(spacing: 18) {
                     if let image = Self.qr(code) {
@@ -614,7 +648,7 @@ struct Receive: View {
                         Text(tr("Rechnung über {} Marbles", Money.text(bill.units))).font(.title3.bold())
                     } else {
                         Text(twoLines(code)).font(.system(.callout, design: .monospaced)).multilineTextAlignment(.center)
-                            .textSelection(.enabled).frame(maxWidth: 440)
+                            .textSelection(.enabled).frame(maxWidth: 480)
                     }
                     HStack {
                         Button {
@@ -633,6 +667,7 @@ struct Receive: View {
                                 }
                             }
                             .controlSize(.large)
+                            if short != nil { Button(isNow ? tr("Kurze Adresse") : tr("Sofort-Adresse")) { store.wantsShort = isNow }.buttonStyle(.link) }
                         }
                     }
                 }
@@ -642,7 +677,7 @@ struct Receive: View {
             if store.view.instant.state == .ready, bill == nil {
                 Card {
                     VStack(alignment: .leading, spacing: 8) {
-                        Text(Phrase.room.text.replacingOccurrences(of: "{}", with: Money.text(store.view.instant.room, short: true))).foregroundStyle(.secondary)
+                        if short == nil { Text(Phrase.room.text(Money.text(store.view.instant.room, short: true))).foregroundStyle(.secondary) }
                         Text(tr("Bestimmten Betrag anfordern")).font(.headline)
                         HStack {
                             TextField(tr("0,00"), text: $amount, prompt: Text(verbatim: "")).field(tr("0,00"), text: amount, width: 200).font(.title2.monospacedDigit())
@@ -651,6 +686,12 @@ struct Receive: View {
                             Button(tr("Rechnung"), action: request).controlSize(.large).disabled(amount.isEmpty)
                         }
                     }
+                }
+            }
+            if bill == nil, let reach = store.view.reach {
+                VStack(alignment: .leading, spacing: 4) {
+                    Toggle(tr("Geld sofort empfangen"), isOn: Binding(get: { reach }, set: { on in Task { await store.reach(on) } }))
+                    Text(Phrase.receiveSwitch.text).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
             }
             if bill == nil {
@@ -687,8 +728,7 @@ struct Send: View {
     @State private var isSaving = false
     @State private var name = ""
     @State private var problem: String?
-    @State private var units: UInt64?
-    @State private var way = Way.block
+    @State private var target: Target?
     @State private var bill: Bill?
 
     var body: some View {
@@ -743,16 +783,15 @@ struct Send: View {
                 .padding(.top, 10)
             }
         }
-        .sheet(isPresented: Binding(get: { units != nil }, set: { if !$0 { units = nil } })) {
-            let units = units ?? 0
-            let address = clean
+        .sheet(item: $target) { to in
+            let address = to.address
             let save = isSaving && known == nil ? name.trimmingCharacters(in: .whitespaces) : ""
-            PasswordSheet(store: store, title: tr("{} Marbles senden?", Money.text(units)),
-                          text: tr("An {}", known?.name ?? tr("diese Adresse")) + ":\n\(twoLines(address))\n\n" + way.text + (store.view.unpaid.contains(address) ? "\n\n" + Phrase.firstPayment.text : "") + (save.isEmpty ? "" : "\n\n" + tr("Wird als „{}“ in den Kontakten gespeichert.", save)),
-                          action: tr("Jetzt senden"), line: "send \(address) \(Money.plain(units))") { _ in
-                (store.recipient, amount, name, isSaving) = ("", "", "", false)
+            let name = known?.name ?? tr("diese Adresse")
+            let more = (store.view.unpaid.contains(address) ? "\n\n" + Phrase.firstPayment.text : "") + (save.isEmpty ? "" : "\n\n" + tr("Wird als „{}“ in den Kontakten gespeichert.", save))
+            PasswordSheet(store: store, to: to, name: name, more: more) { answer in
+                (store.recipient, amount, self.name, isSaving) = ("", "", "", false)
                 store.tab = .overview
-                store.say(Phrase.sent.text)
+                store.sent(answer)
                 if !save.isEmpty { Task { await store.attempt("contact-add \(address) \(save)") } }
             }
         }
@@ -770,11 +809,21 @@ struct Send: View {
             problem = nil
             do {
                 let found = try await store.check(clean, amount)
-                if let new = found.bill { bill = new } else { (units, way) = (found.units, found.way) }
+                (bill, target) = (found.bill, found.target)
             } catch {
                 problem = error.localizedDescription
             }
         }
+    }
+}
+
+extension PasswordSheet {
+    /// Eine Zahlung an eine Adresse.
+    init(store: Store, to: Target, name: String, more: String, done: @escaping (String) -> Void) {
+        let head = tr("An {}", name) + ":\n\(twoLines(to.address))\n\n"
+        let other = to.isInstant ? to.vaultAbout.map { (line: to.vaultLine, text: head + $0 + more) } : nil
+        self.init(store: store, title: tr("{} Marbles senden?", Money.text(to.units)), text: head + to.about + more, action: tr("Jetzt senden"),
+                  line: to.line, most: to.most, asks: to.asks(free: store.view.instant.free), other: other, done: done)
     }
 }
 
@@ -822,7 +871,7 @@ struct Contacts: View {
         }
         .confirmationDialog(tr("{} aus den Kontakten löschen?", removing?.name ?? ""), isPresented: Binding(get: { removing != nil }, set: { if !$0 { removing = nil } })) {
             Button(tr("Löschen"), role: .destructive) {
-                if let c = removing { run("contact-remove \(c.name)", tr("Kontakt gelöscht")) {} }
+                if let c = removing { run("contact-remove \(c.address)", tr("Kontakt gelöscht")) {} }
             }
         }
     }
@@ -848,8 +897,12 @@ struct PasswordSheet: View {
     let text: String
     let action: String
     let line: String
+    /// So viel Netzgebühr steht im Fenster. Kommt im Befehl vor dem Passwort. `nil`: Der Befehl braucht das nicht.
+    var most: UInt64?
     /// Kleine Beträge gehen sofort ohne Passwort.
     var asks = true
+    /// Statt sofort gleich aus dem Tresor: der Befehl und was dann dasteht.
+    var other: (line: String, text: String)?
     /// Bekommt die Antwort des Kerns.
     let done: (String) -> Void
     @Environment(\.dismiss) private var dismiss
@@ -858,11 +911,17 @@ struct PasswordSheet: View {
     @State private var busy = false
     /// Sofort ging es doch nicht.
     @State private var isNeeded = false
+    /// Der Kern nannte eine höhere Netzgebühr. Der nächste Druck stimmt ihr zu.
+    @State private var raised: UInt64?
+    /// Aus dem Tresor gewählt, und: Es ist schon etwas hinausgegangen. Ein zweiter Weg daneben könnte zweimal zahlen.
+    @State private var isOther = false
+    @State private var hasTried = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
             Text(title).font(.title2.bold())
-            Text(text).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            Text(chosen?.text ?? text).foregroundStyle(.secondary).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+            if other != nil, !isOther, !hasTried { Button(tr("Lieber gleich aus dem Tresor")) { isOther = true }.buttonStyle(.link) }
             if needsPassword { SecureField(tr("Passwort"), text: $password, prompt: Text(verbatim: "")).onSubmit(go).field(tr("Passwort"), text: password) }
             if let problem { Label(problem, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.primary, .orange) }
             HStack {
@@ -876,17 +935,21 @@ struct PasswordSheet: View {
         .interactiveDismissDisabled(busy)
     }
 
-    private var needsPassword: Bool { asks || isNeeded }
+    private var chosen: (line: String, text: String)? { isOther ? other : nil }
+    private var needsPassword: Bool { asks || isNeeded || isOther }
 
     private func go() {
         guard !needsPassword || !password.isEmpty, !busy else { return }
-        (busy, problem) = (true, nil)
+        (busy, problem, hasTried) = (true, nil, true)
+        let line = chosen?.line ?? (raised ?? most).map { "\(line) \($0)" } ?? line
         Task {
             do {
                 let answer = try await store.core.call(needsPassword ? "\(line) \(hex(password))" : line)
                 password = ""
                 if answer == "password" {
                     (isNeeded, problem) = (true, Phrase.notInstant.text)
+                } else if answer.hasPrefix("fee "), let fee = UInt64(answer.dropFirst(4)) {
+                    (raised, problem) = (fee, Phrase.feeNow.text(Money.text(fee)))
                 } else {
                     await store.refresh()
                     dismiss()

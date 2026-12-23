@@ -1,5 +1,6 @@
 //! Leichte Wallet: gegen nachgebaute Lügner und gegen echte Nodes.
 
+use marbles::book::Own;
 use marbles::chain::Chain;
 use marbles::dial::Links;
 use marbles::crypto::{Hash, KeyPair};
@@ -513,6 +514,31 @@ fn light_wallet_receives_and_pays() {
     assert!(dl.open_light(&peers).err().unwrap().contains("läuft schon eine Node"));
 }
 
+/// Ohne die neue Datei ist der Zähler vielleicht alt: Dann sucht sie wieder überall.
+#[test]
+fn a_light_wallet_without_its_new_stock_searches_everything() {
+    let (da, dl) = (TempDir::new("stock-a"), TempDir::new("stock-l"));
+    let a = da.node(&[]);
+    a.command("generate 20").unwrap();
+    let peers = [a.listen.unwrap()];
+    let wallet = WalletFile::open(&dl.0.join("wallet.txt")).unwrap().unlock(PASSWORD).unwrap();
+    assert_eq!(amounts(&mut dl.light(&peers))[0], "0.00000000");
+    for own in [Own::short(60), Own::long(500)] {
+        let to = wallet.address_at(own).encode("rmarble");
+        signed(&a, &da.0, &format!("send {to} 2 {}", password())).unwrap();
+        a.command("generate 1").unwrap();
+    }
+    // Die Blöcke mit den Zahlungen sind nicht mehr der neueste, den sie selbst liest.
+    a.command("generate 2").unwrap();
+    assert_eq!(amounts(&mut dl.light(&peers))[0], "0.00000000", "so weit hinten sucht sie sonst nicht");
+    std::fs::write(dl.0.join("wallet.addresses-v3"), "kaputt").unwrap();
+    let mut light = dl.light(&peers);
+    assert_eq!(amounts(&mut light)[0], "2.00000000");
+    secret(&mut light, &dl, "shared-key").unwrap();
+    run(&mut light, "sync").unwrap();
+    assert_eq!(amounts(&mut light)[0], "4.00000000");
+}
+
 /// Auch ohne eigene Node erfährt man von einer neuen Version, und nur von einer echten.
 #[test]
 fn light_wallet_hears_of_a_new_version() {
@@ -915,12 +941,12 @@ fn a_light_wallet_shows_and_pays_the_fee_for_a_crowd() {
         (0..6).for_each(|_| mine(&mut c, vec![], 0));
         let coin = |amount, to| TxOutput { amount, to };
         let mut outputs = vec![coin(1_000_000, rich.address()); 200];
-        outputs.push(coin(300_000_000, own.address_at(1)));
+        outputs.push(coin(300_000_000, own.address_at(Own::short(1))));
         let split = rich.pay_many(&c, 0, &outputs).unwrap();
         mine(&mut c, vec![split], 0);
         let all = c.utxos_of(rich.address());
         let small = all.iter().enumerate().filter(|(_, (_, u))| u.output.amount == 1_000_000);
-        let crowd: Vec<_> = small.map(|(i, _)| rich.pay_many(&c, i, &[coin(100_000, own.address_at(2))]).unwrap()).take(180).collect();
+        let crowd: Vec<_> = small.map(|(i, _)| rich.pay_many(&c, i, &[coin(100_000, own.address_at(Own::short(2)))]).unwrap()).take(180).collect();
         let fees = crowd.iter().map(|tx| 1_000_000 - tx.outputs.iter().map(|o| o.amount).sum::<u64>()).sum();
         mine(&mut c, crowd, fees);
     }

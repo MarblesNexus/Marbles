@@ -290,8 +290,9 @@ pub fn qr(ctx: &Context, address: &str) -> Option<TextureHandle> {
     Some(ctx.load_texture("qr", ColorImage::new([code.width(); 2], pixels), TextureOptions::NEAREST))
 }
 
-/// Eine Adresse in zwei Zeilen, damit sie ohne Umbruch an falscher Stelle passt.
+/// Eine Adresse in gleich langen Zeilen, zwei oder bei der langen Form vier, damit sie ohne Umbruch an falscher Stelle passt.
 pub fn two_lines(address: &str) -> String {
-    let (a, b) = address.split_at(address.len().div_ceil(2));
-    format!("{a}\n{b}")
+    let lines = if address.len() > 100 { 4 } else { 2 };
+    let all: Vec<_> = address.as_bytes().chunks(address.len().div_ceil(lines).max(1)).map(String::from_utf8_lossy).collect();
+    all.join("\n")
 }

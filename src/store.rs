@@ -186,7 +186,7 @@ impl Store {
             file.write_all(&vouched.encode())?;
             file.sync_all()?;
             drop(file);
-            std::fs::rename(half, folder.join(VOUCHED))?;
+            crate::contacts::move_over(&half, &folder.join(VOUCHED))?;
             #[cfg(unix)]
             File::open(folder)?.sync_all()?;
         }
@@ -382,9 +382,9 @@ const WALLET: &str = "wallet.txt";
 
 /// Alles im Datenordner, was nur in einem Netz gilt. Die Wallet gehört nicht dazu. Die Blockdatei steht
 /// am Ende: An ihr erkennen wir ein fremdes Netz, auch wenn das Umräumen unterbrochen wurde.
-const OF_ONE_NET: [&str; 12] = [
+const OF_ONE_NET: [&str; 14] = [
     "state.db", "blocks.signatures", "pending.dat", "pending-hidden.txt", "peers.txt", "peers-proven.txt", "light.dat",
-    "light-spots.dat", "contacts.txt", "contacts.known", "instant", "blocks.dat",
+    "light-spots.dat", "contacts.txt", "contacts.known", "contacts-long.txt", "contacts-long.known", "instant", "blocks.dat",
 ];
 
 /// Worauf Block 1 aufbaut. Bis `testnet2` stand im Kopf noch keine Uhr, und der Vorgänger kam gleich nach

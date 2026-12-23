@@ -4,17 +4,20 @@
 //! Passwort nötig ist und ob das Geld reicht, entscheidet nur diese Datei. Für den Benutzer
 //! gibt es ein einziges Guthaben.
 
+use super::direct::{Tag, best_coin};
 use super::pocket::{BUSY, LIMIT, SPARE};
+use super::route::cost;
 use super::service::{Reply, Service, Setup, USE_CHAIN};
-use super::{Invoice, host, moves, paid, vault};
+use super::pocket::LEAST;
+use super::{Invoice, host, moves, paid, random, vault};
 use crate::book::Book;
-use crate::contacts::replace;
-use crate::crypto::Address;
+use crate::contacts::{Contacts, replace};
+use crate::mailbox::Recipient;
 use crate::dial::{Cover, Links, Way};
 use crate::ledger::parse_amount;
 use crate::mempool::CALM;
 use crate::params::{COIN, Params};
-use crate::signer::Signer;
+use crate::signer::{Purse, Signer};
 use crate::wallet::{NOT_ENOUGH, SEARCH, WalletFile, fee_for};
 use crate::words::{self, mark};
 use std::cell::Cell;
@@ -51,13 +54,20 @@ pub struct Desk {
     fresh: Mutex<Option<Zeroizing<String>>>,
     /// Die App wird beendet.
     ended: AtomicBool,
-    /// Gebot, dessen Gebühr der Nutzer vor dem Senden zuletzt gesehen hat. Mehr zahlt er nicht.
+    /// Gebot, dessen Gebühr der Nutzer vor dem Senden aus dem Tresor zuletzt gesehen hat. Mehr zahlt er nicht.
     shown: Mutex<Option<u64>>,
 }
 
 /// Der Benutzer will keine Sofortzahlungen. Inhalt `DONE`: Es ist auch alles ausgezahlt.
 const PAUSED: &str = "off";
 const DONE: &str = "done";
+const UNREADABLE: &str = "unlesbare Anfrage";
+/// Die Frage, ob der Nutzer aufladen will, kommt nur einmal.
+const OFFERED: &str = "offered";
+/// So viel schlägt sie höchstens vor.
+const FIRST_LOAD: u64 = 10 * COIN;
+/// Als Weg: Marble Run muss erst in den Tresor.
+const COLLECT_FIRST: &str = "collect";
 const LOCKED: &str = "Entsperre zuerst deine Wallet";
 /// Wie `pocket::show`, wenn kein Dienst läuft.
 const NOTHING: &str = "0 0 up 0 0 0 -";
@@ -130,8 +140,9 @@ fn merge(view: &str, overview: &str, own: &[String]) -> String {
     let time = |text: &str| text.split(' ').next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
     let entry = |(n, p): (usize, &str)| {
         let w: Vec<_> = p.split(' ').collect();
-        let [when, kind, amount, fee] = w[..] else { return String::new() };
-        format!("entry {kind} {tip} {when} {amount} {fee} quick-{when}-{n} good {}", words::done(kind))
+        let [when, kind, amount, fee, count] = w[..] else { return String::new() };
+        let state = if count == "1" { words::done(kind).into() } else { words::several(count) };
+        format!("entry {kind} {tip} {when} {amount} {fee} quick-{when}-{n} good {state}")
     };
     let (mut lines, mut last, mut n) = (vec![], None, 0);
     for line in view.lines() {
@@ -179,6 +190,55 @@ fn merge(view: &str, overview: &str, own: &[String]) -> String {
     lines.join("\n")
 }
 
+/// Ein Auftrag aus `Run::show_sends`.
+struct Sending<'a> {
+    id: &'a str,
+    state: &'a str,
+    amount: &'a str,
+    fee: &'a str,
+    time: &'a str,
+    days: u64,
+    txid: &'a str,
+    to: &'a str,
+}
+
+impl<'a> Sending<'a> {
+    fn read(line: &'a str) -> Option<Self> {
+        let w: Vec<_> = line.strip_prefix("order ")?.split(' ').collect();
+        let [id, state, amount, fee, time, days, txid, to] = w[..] else { return None };
+        Some(Sending { id, state, amount, fee, time, days: days.parse().ok()?, txid, to })
+    }
+}
+
+/// Zeigt an, was aus Zahlungen an eine Adresse wurde, solange sie nicht einfach angekommen sind. Was unterwegs ist, steht oben
+/// in der Liste, eine ungeklärte an ihrer Stelle, und wo der Nutzer etwas entscheiden kann, folgt `order KENNUNG ZUSTAND TEXT`.
+fn show_orders(lines: &mut Vec<String>, overview: &str, name: impl Fn(&str) -> String) {
+    let tip = lines.iter().find_map(|l| l.strip_prefix("chain ")?.split(' ').next()).unwrap_or("0").to_string();
+    let is_payment = |l: &str| ["wait ", "entry ", "move "].iter().any(|w| l.starts_with(w));
+    for s in overview.lines().filter_map(Sending::read) {
+        let top = lines.iter().position(|l| is_payment(l)).unwrap_or(lines.len());
+        let (amount, fee, id) = (s.amount, s.fee, s.id);
+        match s.state {
+            "locked" => lines.insert(top, format!("wait out {amount} {fee} lock-{id} info {}", words::locked(s.days))),
+            // Eine beschleunigte Fassung hat eine andere Kennung.
+            "paying" if !lines.iter().any(|l| l.contains(s.txid) || l.starts_with(&format!("wait out {amount} "))) => {
+                lines.insert(top, format!("wait out {amount} {fee} lock-{id} warn {}", mark("wird noch einmal verschickt ✓")));
+            }
+            "unclear" | "noted" => {
+                let time = |l: &str| l.split(' ').nth(3).and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
+                let when = s.time.parse().unwrap_or(0);
+                let is_older = |l: &String| (l.starts_with("entry ") || l.starts_with("move ")) && time(l) <= when;
+                let last = lines.iter().rposition(|l| is_payment(l)).map_or(lines.len(), |at| at + 1);
+                let at = lines.iter().position(is_older).unwrap_or(last);
+                lines.insert(at, format!("entry out {tip} {when} {amount} {fee} lost-{id} warn {}", mark("ungeklärt, frag den Empfänger")));
+            }
+            _ => {}
+        }
+        let units = amount.parse().unwrap_or(0);
+        lines.extend(words::order(s.state, units, &name(s.to)).map(|text| format!("order {id} {} {text}", s.state)));
+    }
+}
+
 impl Desk {
     /// `built_in`: auch mitgelieferte Vermittler benutzen, siehe `host::known`.
     pub fn new(dir: PathBuf, params: Params, mut links: Links, own_hosts: Vec<String>, built_in: bool, node: Ask) -> Self {
@@ -206,11 +266,25 @@ impl Desk {
             // Der Hinweis aus `run` ist gelesen.
             ["instant-noted"] => self.running().ok_or(LOCKED.into()).and_then(|s| s.noted()),
             ["bill", amount] => self.bill(amount),
-            // Was steht im Empfängerfeld? `address BETRAG WEG` oder `bill BETRAG ADRESSE WEG`.
+            // Was steht im Empfängerfeld? `address BETRAG WEG`, oder `bill BETRAG ADRESSE WEG`. Hinter einer Adresse folgen
+            // Zusätze: `bill`, wenn es mit einer Rechnung sofort ginge, `again`, wenn dorthin schon etwas läuft, und bei einem
+            // sofortigen Weg `vault:WEG`, wie es sonst ginge. Fehlt das, reicht der Tresor dafür nicht.
             // Der Weg ist die Gebühr, wenn es sofort geht, sonst `chain:GEBÜHR`, bei Andrang
             // `busy:GEBÜHR`, `chain`, wenn sie noch nicht feststeht, oder `collect`.
             ["check-pay", text] => self.check(text, "0"),
             ["check-pay", text, amount] => self.check(text, amount),
+            // Sofort, sonst mit Passwort aus dem Tresor, für höchstens `most` Netzgebühr. `again`: auch wenn dorthin schon etwas
+            // läuft. `tag` kommt von `check-pay` und wird nur einmal bezahlt. Antwort wie `Service::send`.
+            ["send-now", tag, to, amount, again @ ("once" | "again"), most] => self.send_now(tag, to, amount, again == "again", most, None),
+            ["send-now", tag, to, amount, again @ ("once" | "again"), most, hex] => self.send_now(tag, to, amount, again == "again", most, Some(hex)),
+            // Eine zurückgekommene Zahlung aus dem Tresor schicken oder verwerfen. Was es kostet, sagt vorher `order-fee`.
+            ["order-fee", id] => self.running().ok_or(LOCKED.into()).and_then(|s| s.resend_fee(id)),
+            ["order-send", id, most, hex] => password(hex).and_then(|p| self.send_again(id, most, &p)),
+            ["order-drop", id] => self.running().ok_or(LOCKED.into()).and_then(|s| s.drop_sending(id)),
+            // Soll Geld an die eigene Adresse sofort ankommen?
+            ["instant-receive", on @ ("on" | "off")] => self.running().ok_or(LOCKED.into()).and_then(|s| s.receive(on == "on")),
+            // Nicht aufladen. Von selbst fragt die App danach nicht wieder.
+            ["instant-later"] => self.offered().map(|()| String::new()),
             ["send", to, amount, hex] => password(hex).and_then(|p| self.send(to, amount, &p)),
             ["pay", bill] => self.pay(bill, None),
             ["pay", bill, hex] => self.pay(bill, Some(hex)),
@@ -226,10 +300,52 @@ impl Desk {
             let before = std::mem::replace(&mut overview, self.overview());
             // Wechselte dazwischen Geld seinen Platz, zählte es doppelt oder gar nicht.
             if before.lines().next() == overview.lines().next() {
-                return Ok(merge(&text, &overview, &self.moves(&overview)));
+                return Ok(self.show(&text, &overview));
             }
         }
-        Ok(merge(&(self.node)("view")?, &overview, &self.moves(&overview)))
+        Ok(self.show(&(self.node)("view")?, &overview))
+    }
+
+    fn show(&self, view: &str, overview: &str) -> String {
+        let text = merge(view, overview, &self.moves(overview));
+        let mut lines: Vec<_> = text.lines().map(String::from).collect();
+        let contacts = Contacts::open(&self.dir, self.params.address_prefix).ok();
+        show_orders(&mut lines, overview, |to| {
+            let known = Recipient::decode(to, self.params.address_prefix).and_then(|to| contacts.as_ref()?.name_of(&to).ok()?.map(String::from));
+            // Eine Adresse kommt nie ganz in einen Satz.
+            known.unwrap_or_else(|| format!("{} … {}", &to[..14], &to[to.len() - 8..]))
+        });
+        // Die lange Adresse, solange hier Geld sofort ankommt. Die kurze versteht auch, wer noch eine ältere Version hat.
+        if let Some(at) = lines.iter().position(|l| l.starts_with("receive "))
+            && let Some(Ok(long)) = self.running().map(|s| s.front(&lines[at]["receive ".len()..]))
+            && !long.is_empty()
+        {
+            lines.push(lines[at].replacen("receive", "short", 1));
+            lines[at] = format!("receive {long}");
+        }
+        lines.extend(overview.lines().filter(|l| l.starts_with("reach ")).map(String::from));
+        lines.extend(self.offer(&lines));
+        lines.join("\n")
+    }
+
+    /// Das erste Geld ist da, und Marble Run ist leer: Will der Nutzer aufladen? Die Frage kommt einmal, und von selbst
+    /// geschieht nichts.
+    fn offer(&self, lines: &[String]) -> Option<String> {
+        let run: Vec<_> = lines.iter().find(|l| l.starts_with("run "))?.split(' ').collect();
+        let number = |n: usize| run.get(n).and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+        let is_empty = lines.iter().any(|l| l.starts_with("instant empty ") || l.starts_with("instant off ")) && number(2) + number(3) == 0;
+        let units = number(9).min(FIRST_LOAD) / COIN * COIN;
+        if !is_empty || units < LEAST || lines.iter().any(|l| l.starts_with("note ")) || self.has_host().is_err() {
+            return None;
+        }
+        // Wer schon einmal alles ausgezahlt hat, kennt den Weg.
+        let is_known = |name: &str| self.dir.join("instant").join(name).try_exists().unwrap_or(true);
+        (!is_known(OFFERED) && !is_known(PAUSED)).then(|| format!("note offer {units} {}", words::offer(units)))
+    }
+
+    fn offered(&self) -> Result<(), String> {
+        let dir = self.dir.join("instant");
+        std::fs::create_dir_all(&dir).and_then(|()| replace(&dir.join(OFFERED), b"")).map_err(|e| e.to_string())
     }
 
     /// Was gerade in Frage kommt, hängt davon ab, ob wir unsere Internetadresse verbergen.
@@ -276,7 +392,7 @@ impl Desk {
         }
         let values = ["state", "balance", "opening", "closing", "receive", "free"].map(|name| value(&state, name));
         let mut text = format!("instant {}", values.join(" "));
-        for line in state.lines().filter(|l| ["run ", "payment ", "own ", "held "].iter().any(|w| l.starts_with(w))) {
+        for line in state.lines().filter(|l| ["run ", "payment ", "own ", "held ", "order ", "reach "].iter().any(|w| l.starts_with(w))) {
             text += &format!("\n{line}");
         }
         text
@@ -375,6 +491,8 @@ impl Desk {
             service.keep(&self.shuffled())?;
         }
         service.load(units)?;
+        // Nur ein Merkzettel. Fehlt er, fragt die App eben noch einmal.
+        let _ = self.offered();
         service.auto(auto)
     }
 
@@ -426,20 +544,34 @@ impl Desk {
 
     fn check(&self, text: &str, amount: &str) -> Reply {
         if !Invoice::is(text) {
-            if Address::decode(text, self.params.address_prefix).is_none() {
-                return Err("Diese Adresse ist nicht gültig. Bitte vollständig kopieren".into());
-            }
+            let to = Recipient::decode(text, self.params.address_prefix).ok_or("Diese Adresse ist nicht gültig. Bitte vollständig kopieren")?;
+            // Lieber jetzt als nach dem Passwort.
+            Contacts::open(&self.dir, self.params.address_prefix)?.name_of(&to)?;
             let units = parse_amount(amount).ok_or("ungültiger Betrag")?;
-            return Ok(format!("address {units} {}", self.chain_way(units)?));
+            let reach = self.running().map_or(Ok(USE_CHAIN.into()), |s| s.reach(text, units))?;
+            let again = if reach.ends_with(" again") { " again" } else { "" };
+            if let Some(fee) = reach.strip_prefix("instant ") {
+                let vault = self.vault_way(units).map_or(String::new(), |way| format!(" vault:{way}"));
+                let tag = hex::encode(&random()?[..size_of::<Tag>()]);
+                return Ok(format!("address {units} {} tag:{tag}{vault}{again}", fee.trim_end_matches(" again")));
+            }
+            let faster = if self.would_be_instant(units) { " bill" } else { "" };
+            return Ok(format!("address {units} {}{faster}{again}", self.show_way(units)?));
         }
         let invoice = self.read(text)?;
         paid::check(&self.dir.join("instant"), &invoice.hash)?;
         let quote = self.running().map_or(Ok(USE_CHAIN.into()), |s| s.quote(text))?;
         let way = match quote.strip_prefix("instant ") {
             Some(fee) => fee.into(),
-            None => self.chain_way(invoice.amount)?,
+            None => self.show_way(invoice.amount)?,
         };
         Ok(format!("bill {} {} {way}", invoice.amount, invoice.address.encode(self.params.address_prefix)))
+    }
+
+    /// Ginge so viel samt Maut sofort, wenn der Empfänger eine Rechnung schriebe?
+    fn would_be_instant(&self, units: u64) -> bool {
+        let most = self.running().and_then(|s| s.state().ok()).and_then(|state| value(&state, "send").parse().ok()).unwrap_or(0);
+        units > 0 && cost(units, 1) <= most
     }
 
     /// Verfügbar auf der Kette.
@@ -447,31 +579,76 @@ impl Desk {
         Ok(value(&(self.node)("view")?, "balance").parse().unwrap_or(0))
     }
 
-    /// `collect`: Es reicht nur, wenn das Portemonnaie dazukommt.
-    fn chain_way(&self, units: u64) -> Reply {
+    /// Der Weg über die Kette, wie ihn der Nutzer gleich sieht. Teurer wird es danach nicht.
+    fn show_way(&self, units: u64) -> Reply {
+        let (way, rate) = self.chain_way(units)?;
+        *lock(&self.shown) = rate;
+        Ok(way)
+    }
+
+    /// Der Weg, wenn es sofort doch nicht geht, mit der Netzgebühr der Zahlung, die der Auftrag dann festlegt. `None`: Dafür
+    /// reicht der Tresor nicht. Marble Run löst sich dafür nie auf, also zählt nur, was schon dort ist.
+    fn vault_way(&self, units: u64) -> Option<String> {
+        let (way, _) = self.chain_way(units).ok().filter(|(way, _)| way != COLLECT_FIRST)?;
+        let Some((kind, fee)) = way.split_once(':') else { return Some(way) };
+        let Ok((purse, book)) = self.purse() else { return Some(USE_CHAIN.into()) };
+        let (_, bound) = best_coin(purse, &book, units)?;
+        // Aus demselben Fenster geht es auch gleich aus dem Tresor.
+        Some(format!("{kind}:{}", bound.max(fee.parse().unwrap_or(0))))
+    }
+
+    /// Weg und Gebot. `collect`: Es reicht nur, wenn das Portemonnaie dazukommt.
+    fn chain_way(&self, units: u64) -> Result<(String, Option<u64>), String> {
         let free = self.on_chain()?;
-        *lock(&self.shown) = None;
         if units <= free {
             match self.chain_fee(units) {
-                Ok((rate, fee)) => {
-                    *lock(&self.shown) = Some(rate);
-                    return Ok(format!("{}:{fee}", if rate > CALM { "busy" } else { USE_CHAIN }));
-                }
+                Ok((rate, fee)) => return Ok((format!("{}:{fee}", if rate > CALM { "busy" } else { USE_CHAIN }), Some(rate))),
                 // Der Betrag ginge, die Gebühr dazu nicht mehr.
                 Err(why) if why == NOT_ENOUGH => {}
-                Err(_) => return Ok(USE_CHAIN.into()),
+                Err(_) => return Ok((USE_CHAIN.into(), None)),
             }
         }
         let near = self.running().and_then(|s| s.state().ok()).map_or(0, |state| value(&state, "near").parse().unwrap_or(0));
-        if near > 0 && units <= free + near { Ok("collect".into()) } else { Err(words::TOO_MUCH.into()) }
+        if near > 0 && units <= free + near { Ok((COLLECT_FIRST.into(), None)) } else { Err(words::TOO_MUCH.into()) }
     }
 
     /// Gebot und Gebühr einer Zahlung über die Kette, nach dem Stand von eben.
     fn chain_fee(&self, units: u64) -> Result<(u64, u64), String> {
+        let (purse, book) = self.purse()?;
+        Ok((purse.rate, fee_for(&purse, book.addresses(), units)?))
+    }
+
+    fn purse(&self) -> Result<(Purse, Book), String> {
         let mut node = |line: &str| (self.node)(line);
         let purse = Signer { dir: &self.dir, params: &self.params, node: &mut node }.coins("funds-now")?;
-        let book = Book::open(&self.dir.join("wallet.txt")).map_err(|e| e.to_string())?;
-        Ok((purse.rate, fee_for(&purse, book.addresses(), units)?))
+        Ok((purse, Book::open(&self.dir.join("wallet.txt")).map_err(|e| e.to_string())?))
+    }
+
+    /// Sofort an eine Adresse. Ohne Passwort nur kleine Beträge und nie aus dem Tresor.
+    fn send_now(&self, tag: &str, to: &str, amount: &str, again: bool, most: &str, hex: Option<&str>) -> Reply {
+        let tag: Tag = hex::decode(tag).ok().and_then(|raw| raw.try_into().ok()).ok_or(UNREADABLE)?;
+        let most = most.parse().map_err(|_| UNREADABLE)?;
+        let units = parse_amount(amount).filter(|u| *u > 0).ok_or("ungültiger Betrag")?;
+        let password = hex.map(password).transpose()?;
+        if let Some(password) = &password {
+            self.unlock(password)?;
+        }
+        let service = self.running().ok_or(LOCKED)?;
+        if password.is_none() && units > service.free() {
+            return Ok("password".into());
+        }
+        let done = service.send(tag, to, units, again, password.as_ref().map(|_| most))?;
+        // Das Passwort hülfe nur, wenn der Tresor auch reicht.
+        if done == "password" && self.chain_way(units).map_or(true, |(way, _)| way == COLLECT_FIRST) {
+            return Err("Sofort ging es nicht, und im Tresor ist dafür nicht genug. Es ist nichts bezahlt".into());
+        }
+        Ok(done)
+    }
+
+    fn send_again(&self, id: &str, most: &str, password: &str) -> Reply {
+        let most = most.parse().map_err(|_| UNREADABLE)?;
+        self.unlock(password)?;
+        self.running().ok_or(LOCKED)?.send_again(id, most)
     }
 
     /// Über die Kette. Reicht es dort nicht, kommt zuerst das Portemonnaie dazu. Das dauert
@@ -569,16 +746,35 @@ mod tests {
         let plain = desk.line("view").unwrap().unwrap();
         assert_eq!(plain, format!("{view}\ninstant none 0 0 0 0 0\nrun 2 0 0 up 0 0 0 - 0"));
         assert!(desk.line("send a b").is_none());
-        let merged = merge(view, "instant ready 5 0 0 0 0\npayment 850 in 4 0\npayment 500 out 3 1\npayment 100 in 2 0", &["bb".into(), "aa".into()]);
+        let merged = merge(view, "instant ready 5 0 0 0 0\npayment 850 in 4 0 1\npayment 500 out 3 1 1\npayment 100 in 2 0 4", &["bb".into(), "aa".into()]);
         let kinds: Vec<_> = merged.lines().filter(|l| l.starts_with("entry") || l.starts_with("wait")).map(|l| l.split(' ').take(4).collect::<Vec<_>>().join(" ")).collect();
         assert_eq!(kinds, ["entry in 9 850", "entry out 9 500", "entry mined 3 300", "entry in 9 100"]);
+        assert_eq!(merged.lines().filter(|l| l.contains("kleine Zahlungen")).count(), 1);
         assert!(merged.contains("\nmove self 8 800 7 1 bb\n") && !merged.contains(" aa"), "{merged}");
         assert!(merge(view, "instant locked 0 0 0 0 0", &["bb".into()]).contains("\nmove out 8 800 7 1 bb\n"));
         let paid_out = "chain 9 900\nwait in 5 0 dd warn x\nhint info announced 5 Marbles";
         assert_eq!(merge(paid_out, "instant ready 5 0 0 0 0", &["dd".into()]), "chain 9 900\ninstant ready 5 0 0 0 0\nrun 5 0 0 up 0 0 0 - 0\nsays Lade auf, dann bezahlst du in Sekunden.");
         assert!(merge(paid_out, "instant ready 5 0 0 0 0", &[]).contains("hint info announced"));
         assert!(merged.contains("unpaid zz\ninstant ready 5 0 0 0 0\nrun "));
-        assert_eq!(merge("chain 9 900", "instant ready 5 0 0 0 0\npayment 1 in 4 0", &[]).lines().count(), 5);
+        assert_eq!(merge("chain 9 900", "instant ready 5 0 0 0 0\npayment 1 in 4 0 1", &[]).lines().count(), 5);
+    }
+
+    /// Was unterwegs ist, steht oben, was ungeklärt ist, zu seiner Zeit. Und was auf der Kette schon zu sehen ist, steht nicht
+    /// noch einmal da.
+    #[test]
+    fn payments_to_an_address_find_their_place() {
+        let view = "chain 9 900\nwait out 7 1 tx1 info x\nentry in 9 800 7 0 bb good x\nentry in 8 300 7 0 cc good x\nunpaid zz";
+        let order = |state: &str, amount: u64, tx: &str| format!("order id{amount} {state} {amount} 1 500 6 {tx} addr");
+        let all = [order("locked", 5, "-"), order("paying", 7, "tx1"), order("paying", 6, "tx2"), order("unclear", 4, "-"), order("noted", 3, "-"), order("back", 2, "-"), order("stuck", 8, "tx3")];
+        let mut lines: Vec<_> = view.lines().map(String::from).collect();
+        show_orders(&mut lines, &all.join("\n"), |to| to.to_uppercase());
+        let found: Vec<_> = lines.iter().map(|l| l.split(' ').take(3).chain(l.split(' ').filter(|w| w.contains('-'))).collect::<Vec<_>>().join(" ")).collect();
+        assert_eq!(found, [
+            "chain 9 900", "wait out 6 lock-id6", "wait out 5 lock-id5", "wait out 7", "entry in 9", "entry out 9 lost-id3", "entry out 9 lost-id4", "entry in 8", "unpaid zz",
+            "order id4 unclear", "order id2 back", "order id8 stuck",
+        ]);
+        assert!(lines[2].ends_with("noch unterwegs ✓ · Spätestens in 6 Tagen ist das Geld zurück"), "{}", lines[2]);
+        assert!(lines.iter().any(|l| l.starts_with("order id2 back 0,00000002 Marbles an ADDR wurden nicht gesendet")), "{lines:?}");
     }
 
     /// Eine Adresse aus dem vorigen Testnetz ist ein anderer Fall als gar keine.

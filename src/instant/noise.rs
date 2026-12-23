@@ -20,6 +20,8 @@ use std::thread::JoinHandle;
 mod common;
 #[path = "bait.rs"]
 pub(super) mod bait;
+#[path = "sly.rs"]
+mod sly;
 
 const PASSWORD: &str = "nur ein test";
 /// Blöcke kommen hier auf Zuruf.
@@ -42,6 +44,9 @@ static SENT: AtomicUsize = AtomicUsize::new(0);
 
 /// Was statt dieser Nachricht hinausgeht. `None`: Dieser Teilnehmer ist ehrlich.
 pub(super) fn bend(packet: &Packet) -> Option<Vec<Packet>> {
+    if let Some(changed) = sly::change(packet) {
+        return Some(vec![changed]);
+    }
     ODD.with_borrow_mut(|odd| {
         let Odd { dice, old, armed } = odd.as_mut()?;
         old.push_back(packet.clone());
@@ -174,7 +179,7 @@ impl Drop for Home {
     }
 }
 
-/// Ein laufender Vermittler.
+/// Ein laufender Vermittler, oder ein Kunde im Terminal.
 struct Host {
     lines: Option<Lines<String>>,
     thread: Option<JoinHandle<Result<(), String>>>,
@@ -183,13 +188,18 @@ struct Host {
 
 impl Host {
     fn start(home: &Home, odd: Option<(usize, Arc<AtomicBool>)>) -> Self {
+        Self::start_with(home, home.way(odd), [true, false])
+    }
+
+    /// `how`: ist es ein Vermittler, und verschweigt er Geheimcodes, die er kennt?
+    fn start_with(home: &Home, mut way: impl FnMut(&str) -> Result<String, String> + Send + 'static, how: [bool; 2]) -> Self {
         let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
         let (lines, typed) = channel::<String>();
         let (say, said) = channel();
-        let (dir, mut way) = (home.dir.clone(), home.way(odd));
+        let dir = home.dir.clone();
         let thread = std::thread::spawn(move || {
             let mut tell = |text| drop(say.send(text));
-            let wallets = Wallets { dir: &dir, params: &Params::regtest(), node: &mut way, tell: &mut tell, links: Links::default(), hosting: true, holding: false };
+            let wallets = Wallets { dir: &dir, params: &Params::regtest(), node: &mut way, tell: &mut tell, links: Links::default(), hosting: how[0], holding: how[1] };
             super::run(wallets, PASSWORD, Some(port), move || typed.recv().ok())
         });
         Host { lines: Some(lines), thread: Some(thread), said }
@@ -252,14 +262,19 @@ fn village(name: &str) -> Vec<Home> {
     open.extend(["one", "two"].map(|n| Home::new(&format!("{name}-{n}"), &[peer])));
     for home in &open {
         home.ask("generate 8");
-        let height = home.ask("view").lines().next().unwrap().to_string();
-        let start = Instant::now();
-        while open.iter().any(|h| h.ask("view").lines().next() != Some(&height)) {
-            assert!(start.elapsed() < PATIENCE, "die Nodes finden nicht zusammen");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        level(&open, home);
     }
     open
+}
+
+/// Wartet, bis alle so weit sind wie `first`.
+fn level(open: &[Home], first: &Home) {
+    let height = first.ask("view").lines().next().unwrap().to_string();
+    let start = Instant::now();
+    while open.iter().any(|h| h.ask("view").lines().next() != Some(&height)) {
+        assert!(start.elapsed() < PATIENCE, "die Nodes finden nicht zusammen");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 fn odd_customer(seed: usize) {

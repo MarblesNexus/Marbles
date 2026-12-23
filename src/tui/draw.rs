@@ -200,6 +200,7 @@ fn wallet(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         Tab::Mining => mining(f, area, app),
     };
     if let Some((prompt, field)) = &app.prompt {
+        let resend;
         let (title, info, input, action) = match prompt {
             Prompt::SpeedUp(_) => (tr("Zahlung beschleunigen"), tr(words::SPEEDUP), tr("Passwort"), tr("beschleunigen")),
             Prompt::Instant(line) => {
@@ -220,6 +221,10 @@ fn wallet(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
             }
             Prompt::Move { down: true } => (tr("In den Tresor auszahlen"), tr("So viel wieder auf die Blockchain. Leer heißt alles."), tr("Wie viele Marbles?"), tr("weiter")),
             Prompt::Move { down: false } => (tr("Marble Run aufladen"), tr("So viel soll sofort bezahlbar werden, höchstens 25 Marbles insgesamt."), tr("Wie viele Marbles?"), tr("weiter")),
+            Prompt::Order(_, fee) => {
+                resend = words::fill(words::RESEND, &[&words::money(*fee)]);
+                (tr("Aus dem Tresor senden"), resend.as_str(), tr("Passwort"), tr("jetzt senden"))
+            }
             Prompt::Request => (tr("Rechnung"), tr("Bestimmten Betrag anfordern"), tr("Wie viele Marbles?"), tr("weiter")),
         };
         let rows = wrap(info, 54).len().max(2) as u16;
@@ -275,11 +280,20 @@ fn sides(app: &App) -> Vec<Line<'static>> {
 /// Was sich mit Marble Run gerade tun lässt, als Tasten.
 pub(super) fn moves(app: &App) -> Vec<(&'static str, &'static str)> {
     let (v, mut keys) = (&app.view, vec![]);
+    if app.tab == Tab::Overview && let Some([_, state, _]) = v.orders.first() {
+        if state != "unclear" {
+            keys.push(("t", tr("aus dem Tresor senden")));
+        }
+        if state != "stuck" {
+            keys.push(("w", if state == "back" { tr("verwerfen") } else { tr("verstanden") }));
+        }
+    }
     if app.tab != Tab::Overview || matches!(v.quick.state.as_str(), "" | "none") {
         return keys;
     }
     if v.quick.state == "locked" {
-        return vec![("i", tr("entsperren"))];
+        keys.push(("i", tr("entsperren")));
+        return keys;
     }
     if v.run.moving == 0 && v.run.most >= COIN {
         keys.push(("o", tr("aufladen")));
@@ -287,8 +301,8 @@ pub(super) fn moves(app: &App) -> Vec<(&'static str, &'static str)> {
     if v.run.moving == 0 && v.run.inside > 0 {
         keys.push(("p", tr("auszahlen")));
     }
-    if v.run.note.is_some() {
-        keys.push(("v", tr("verstanden")));
+    if let Some((name, _)) = &v.run.note {
+        keys.push(("v", if name == "offer" { tr("nicht jetzt") } else { tr("verstanden") }));
     }
     keys
 }
@@ -323,8 +337,11 @@ pub(super) fn alerts(app: &App, width: u16) -> Vec<Line<'static>> {
             lines.push(Line::from(format!("{} {part}", if i == 0 { mark } else { " " }).fg(color)));
         }
     }
-    if let Some(note) = &app.view.run.note {
-        for (i, part) in wrap(note, usize::from(width.min(100)).saturating_sub(2)).into_iter().enumerate() {
+    // Die Tasten gelten für den ersten Auftrag, die anderen kommen danach dran.
+    let order = app.view.orders.first().map(|[_, _, text]| (text, ["t", "w"]));
+    for (note, own) in order.into_iter().chain(app.view.run.note.as_ref().map(|(_, text)| (text, ["v", "v"]))) {
+        let keys: Vec<_> = moves(app).into_iter().filter(|(key, _)| own.contains(key)).map(|(key, what)| format!("[{key}] {what}")).collect();
+        for (i, part) in wrap(&format!("{note} {}", keys.join("  ")), usize::from(width.min(100)).saturating_sub(2)).into_iter().enumerate() {
             lines.push(Line::from(format!("{} {part}", if i == 0 { "›" } else { " " }).fg(ACCENT)));
         }
     }
@@ -378,7 +395,8 @@ fn overview(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         entries(f, list, app, None);
     }
     let mut keys = vec![("e", tr("empfangen")), ("s", tr("senden")), ("←→", tr("wechseln"))];
-    keys.extend(moves(app));
+    // Was zu einem Hinweis gehört, steht schon bei ihm.
+    keys.extend(moves(app).into_iter().filter(|(key, _)| !["t", "w", "v"].contains(key)));
     keys.extend([("l", other()), ("q", tr("beenden"))]);
     hints(&keys)
 }
@@ -541,7 +559,7 @@ fn qr(text: &str) -> Option<Vec<Line<'static>>> {
 
 fn receive(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
     let bill = app.bill.as_ref();
-    let address = bill.map_or(&app.view.receive, |(_, code)| code);
+    let address = bill.map_or(app.shown_address(), |(_, code)| code.as_str());
     let code = qr(address).unwrap_or_default();
     let (w, h) = (code.first().map_or(0, Line::width) as u16, code.len() as u16);
     // Der Code darf den Rand oben und unten mitbenutzen, dann passt er auch in 24 Zeilen.
@@ -560,9 +578,21 @@ fn receive(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         lines.push(Line::from(String::from_utf8_lossy(part).to_string().fg(ACCENT)));
     }
     lines.push(Line::from(""));
-    let about = [tr("Zeig den QR-Code oder schick die Adresse weiter."), tr("Nach jeder Zahlung erscheint hier automatisch eine neue. Alte Adressen funktionieren weiter.")];
-    for hint in if bill.is_some() { vec![tr(words::BILL)] } else { about.to_vec() } {
+    let is_now = app.view.short.is_some() && !app.wants_short;
+    let about = match () {
+        () if bill.is_some() => vec![tr(words::BILL).to_string()],
+        () if is_now => vec![words::fill(words::RECEIVE_NOW, &[&short(app.view.quick.room)]) + " [k] " + tr("Kurze Adresse")],
+        () if app.view.short.is_some() => vec![format!("{} [k] {}", tr(words::RECEIVE_SHORT), tr("Sofort-Adresse"))],
+        () => vec![tr("Zeig den QR-Code oder schick die Adresse weiter.").into(), tr("Nach jeder Zahlung erscheint hier automatisch eine neue. Alte Adressen funktionieren weiter.").into()],
+    };
+    for hint in about {
         lines.push(Line::from(hint.fg(DIM)));
+        lines.push(Line::from(""));
+    }
+    if let Some(on) = app.view.reach.filter(|_| bill.is_none()) {
+        let (mark, color) = if on { ("[✓] ", GOOD) } else { ("[ ] ", DIM) };
+        lines.push(Line::from(vec![mark.fg(color), tr("Geld sofort empfangen").fg(TEXT), "  F2".fg(ACCENT).bold()]));
+        lines.push(Line::from(tr(words::RECEIVE_SWITCH).fg(DIM)));
         lines.push(Line::from(""));
     }
     if !fits {
@@ -638,7 +668,7 @@ fn send(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         f.render_widget(Paragraph::new(lines), info);
         return hints(&[("Enter", tr("weiter")), ("↑↓", tr("Feld wechseln")), ("Tab", tr("nächster Bereich")), ("Esc", tr("zurück"))]);
     }
-    let [summary, password] = Layout::vertical([Constraint::Max(16), Constraint::Length(3)]).areas(area);
+    let [summary, password] = Layout::vertical([Constraint::Max(if form.faster || form.is_instant() { 20 } else { 16 }), Constraint::Length(3)]).areas(area);
     let block = card(tr("Stimmt alles?"), WARN);
     let inner = block.inner(summary).inner(Margin::new(1, 0));
     f.render_widget(block, summary);
@@ -658,6 +688,9 @@ fn send(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         lines.truncate(2);
         lines.push(Line::from(""));
     }
+    if form.again {
+        lines.extend(wrap(tr(words::AGAIN), inner.width.into()).into_iter().map(|l| Line::from(l.fg(WARN))));
+    }
     let by_block = |text: &str, fee: &str| text.replace("{}", &pretty(fee.parse().unwrap_or(0)));
     let about = match form.way.parse() {
         Ok(fee) => trf!("Kommt sofort an, über Marble Run. Maut: {} Marbles.", pretty(fee)),
@@ -667,6 +700,20 @@ fn send(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         Err(_) => tr(words::BY_BLOCK).into(),
     };
     lines.extend(wrap(&about, inner.width.into()).into_iter().map(|l| Line::from(l.fg(TEXT))));
+    if form.raised {
+        lines.extend(wrap(&words::fill(words::FEE_NOW, &[&words::money(form.most)]), inner.width.into()).into_iter().map(|l| Line::from(l.fg(WARN))));
+    } else if form.is_instant() && !form.bill {
+        let fee = form.vault.as_ref().map(|way| way.split_once(':').map(|(_, fee)| fee));
+        let about = match fee {
+            Some(Some(fee)) => by_block(tr(words::OR_VAULT), fee),
+            Some(None) => tr(words::OR_VAULT_ANY).into(),
+            None => tr(words::OR_NOTHING).into(),
+        };
+        lines.extend(wrap(&about, inner.width.into()).into_iter().map(|l| Line::from(l.fg(DIM))));
+    }
+    if form.faster {
+        lines.extend(wrap(tr(words::ASK_BILL), inner.width.into()).into_iter().map(|l| Line::from(l.fg(DIM))));
+    }
     lines.push(Line::from(""));
     if app.view.unpaid.iter().any(|a| a == form.fields[0].text.trim()) {
         lines.extend(wrap(tr(words::FIRST_PAYMENT), inner.width.into()).into_iter().map(|l| Line::from(l.fg(WARN))));
@@ -677,11 +724,14 @@ fn send(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         f.render_widget(Paragraph::new(tr("wird gesendet …")).fg(ACCENT), password);
         return hints(&[]);
     }
-    if form.is_free(app.view.quick.free) {
-        return hints(&[("Enter", tr("jetzt senden")), ("Esc", tr("ändern"))]);
+    let mut keys = vec![("Enter", tr("jetzt senden")), ("Esc", tr("ändern"))];
+    if form.vault.is_some() && !form.tried {
+        keys.push(("F3", tr("Lieber gleich aus dem Tresor")));
     }
-    field(f, password, tr("Passwort"), &form.fields[2], true);
-    hints(&[("Enter", tr("jetzt senden")), ("Esc", tr("ändern"))])
+    if !form.is_free(app.view.quick.free) {
+        field(f, password, tr("Passwort"), &form.fields[2], true);
+    }
+    hints(&keys)
 }
 
 fn history(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
@@ -696,9 +746,8 @@ fn history(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         let inner = block.inner(detail).inner(Margin::new(1, 0));
         f.render_widget(block, detail);
         let place = match e.block {
-            None if words::is_held(&e.txid) => tr("wartet auf den Empfänger").into(),
-            None => tr("wartet auf den nächsten Block").into(),
-            Some(_) if e.txid.starts_with("quick-") || words::mined_count(&e.txid).is_some() => String::new(),
+            None => tr(words::waits_for(&e.txid)).into(),
+            Some(_) if words::is_quick(&e.txid) || words::mined_count(&e.txid).is_some() => String::new(),
             Some((h, _)) => match words::confirmations(h, app.view.height) {
                 1 => trf!("1 Bestätigung, Block {}", h),
                 n => trf!("{} Bestätigungen, Block {}", n, h),
@@ -706,7 +755,7 @@ fn history(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
         };
         let fee = match e.fee {
             0 => String::new(),
-            fee if e.txid.starts_with("quick-") => format!("   {}", trf!("Maut {}", pretty(fee))),
+            fee if words::is_quick(&e.txid) || words::is_held(&e.txid) => format!("   {}", trf!("Maut {}", pretty(fee))),
             fee => format!("   {}", trf!("Gebühr {}", pretty(fee))),
         };
         let more = match words::split_state(&e.state.1).2 {
@@ -714,7 +763,7 @@ fn history(f: &mut Frame, area: Rect, app: &App) -> Line<'static> {
             more => format!("{more}   "),
         };
         let mut lines = vec![Line::from(tr(e.about()).fg(TEXT)), Line::from(format!("{more}{place}{fee}").trim().to_string().fg(DIM))];
-        if !e.txid.starts_with("quick-") && words::mined_count(&e.txid).is_none() {
+        if !words::is_quick(&e.txid) && !words::is_held(&e.txid) && words::mined_count(&e.txid).is_none() {
             lines.push(Line::from(e.txid.clone().fg(DIM)));
         }
         f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), inner);

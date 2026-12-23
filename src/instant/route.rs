@@ -10,6 +10,7 @@
 //!
 //! Was Gastgeber sehen: Betrag, Ziel-Gastgeber und eine Zufallszahl statt des Empfängers.
 
+use super::direct::Taken;
 use super::service::{Reply, USE_CHAIN};
 use super::vault::Vault;
 use super::atlas::{Badge, Page};
@@ -27,10 +28,10 @@ use std::sync::Arc;
 use std::sync::mpsc::SyncSender;
 use std::time::{Duration, Instant};
 
-/// Gebühr je Gastgeber: 0,05 %, höchstens 0,05 Marbles. Für alle gleich, dann kann der
+/// Gebühr je Gastgeber: 0,05 %, höchstens 0,005 Marbles. Für alle gleich, dann kann der
 /// Zahlende sie ausrechnen, ohne jeden zu fragen.
 const FEE_SHARE: u64 = 2_000;
-const MAX_FEE: u64 = COIN / 20;
+const MAX_FEE: u64 = COIN / 200;
 /// Höchstens so viele Gastgeber hintereinander. Jeder verlängert die Sperre im Störfall.
 pub const MAX_HOSTS: u8 = 4;
 /// So viele angekündigte Rechnungen merkt sich ein Vermittler je Leitung. Sind es bei allen zusammen sehr viele,
@@ -210,7 +211,7 @@ pub struct Invoice {
     pub amount: u64,
     /// Geht es nicht sofort, lässt sie sich hierhin über die Kette bezahlen.
     pub address: Address,
-    hints: Vec<Hint>,
+    pub(super) hints: Vec<Hint>,
 }
 
 const INVOICE: &str = "marbles-pay-";
@@ -248,6 +249,13 @@ pub struct Bill {
     paid: bool,
 }
 
+impl Bill {
+    /// Für eine Zahlung ohne Rechnung, die wir eben annehmen, siehe `direct`.
+    pub(super) fn taken(code: Bytes32, amount: u64) -> Self {
+        Bill { code, amount, paid: true }
+    }
+}
+
 const BILL: &[u8] = b"marbles-bill-v1";
 
 impl Bill {
@@ -255,7 +263,7 @@ impl Bill {
         format!("{}.bill", hex::encode(&hash.0[..16]))
     }
 
-    fn save(&self, vault: &mut Vault, wallet: &Wallet) -> Fatal {
+    pub(super) fn save(&self, vault: &mut Vault, wallet: &Wallet) -> Fatal {
         let raw = [&self.code[..], &self.amount.to_le_bytes(), &[self.paid.into()]].concat();
         vault.put(&Self::record(&sha256(&self.code)), seal::close(wallet, BILL, &raw)?);
         Ok(())
@@ -440,6 +448,11 @@ impl Run<'_> {
         self.round.enters(order.hash, way.entry);
     }
 
+    /// Eine eigene Zahlung an ein Postfach, über einen Vermittler.
+    pub(super) fn lock_direct(&mut self, entry: usize, order: Order) {
+        self.lock(&Way { entry, hosts: 1, to: order.to }, order, true, 0);
+    }
+
     /// Eigene Rechnung mit diesem Hash.
     fn own_bill(&self, hash: &Hash) -> Result<Option<Bill>, String> {
         let Some(data) = self.vault.get(&Bill::record(hash))? else { return Ok(None) };
@@ -459,7 +472,7 @@ impl Run<'_> {
             return None;
         }
         let noted = self.recipients.get(&to.alias).filter(|(h, _)| h == hash).map(|(_, found)| *found);
-        noted.unwrap_or_else(|| Some(self.entries.recipients(&[(*hash, to.alias)]).first()?.1))
+        noted.unwrap_or_else(|| self.box_line(&to.alias).or_else(|| Some(self.entries.recipients(&[(*hash, to.alias)]).first()?.1)))
     }
 
     /// Ein Vermittler sucht nur, was an ihn gerichtet ist. Wer keinen hat, nennt auch keinen.
@@ -493,7 +506,8 @@ impl Run<'_> {
         let line = self.expected.get(alias).and_then(|secret| self.entries.find(secret));
         let root = |i: usize| self.root_of(i).unwrap_or(i);
         let maybe = [line, line.map(root), from.map(root)].into_iter().flatten().map(|i| self.entries[i].secret);
-        maybe.into_iter().find(|secret| Hint::alias(secret, hash) == *alias)
+        // Oder es ist die Nummer eines Postfachs. Beides zugleich kann es nicht sein, siehe `mailbox::stem`.
+        maybe.into_iter().find(|secret| Hint::alias(secret, hash) == *alias).or_else(|| self.box_line(alias))
     }
 
     /// Ein Kunde kündigt an, was in seiner Rechnung steht. Fehlt das, etwa nach einem Neustart, wird gesucht.
@@ -529,6 +543,7 @@ impl Run<'_> {
         }
         self.wake()?;
         self.start_payments()?;
+        self.drive()?;
         self.forget();
         let mut busy = self.round.busy.clone();
         busy.sort_unstable();
@@ -566,6 +581,9 @@ impl Run<'_> {
     /// Eine eigene Zahlung ist angekommen oder zurück.
     fn settled(&mut self, task: &Task) -> Fatal {
         let (hash, amount) = (task.order.hash, format_amount(task.order.amount));
+        if self.settles(&hash, self.code(&hash).is_some())? {
+            return Ok(());
+        }
         let started = self.payments.iter().position(|p| p.invoice.hash == hash);
         if self.code(&hash).is_some() {
             let started = started.map(|p| self.payments.remove(p));
@@ -578,6 +596,22 @@ impl Run<'_> {
             self.commit()?;
             paid::release(&self.dir, &hash);
             self.said.push(format!("Nicht angekommen, das Geld ist zurück: {amount}"));
+        }
+        Ok(())
+    }
+
+    /// Eigene Zahlungen aus Kanal `i`, die verschwunden sind, ohne dass wir sahen, wie: Unsere Datei war eine alte Kopie.
+    /// Vielleicht kamen sie an. Ihre Rechnungen bleiben deshalb gesperrt, sonst ginge dasselbe noch einmal hinaus.
+    pub(super) fn lose_track(&mut self, i: usize) -> Fatal {
+        let there: HashSet<Hash> = self.entries[i].locks().map(|l| l.hash).collect();
+        let known = |hash: &Hash| self.code(hash).is_some() || self.entries[i].channel.as_ref().is_some_and(|c| c.secret(hash).is_some());
+        let lost: Vec<_> = self.entries[i].tasks.iter().filter(|t| t.own && !there.contains(&t.order.hash) && !known(&t.order.hash)).map(|t| t.order).collect();
+        for order in lost {
+            self.entries[i].tasks.retain(|t| t.order.hash != order.hash);
+            if self.loses(&order.hash)? {
+                continue;
+            }
+            self.said.push(format!("Ob {} ankamen, ist unklar, denn diese Wallet war eine ältere Kopie. Frag den Empfänger, bevor du noch einmal zahlst", format_amount(order.amount)));
         }
         Ok(())
     }
@@ -637,6 +671,18 @@ impl Run<'_> {
                     self.entries[i].wishes.push_front(Wish::Change(Change::Redeem(code), None));
                     continue;
                 }
+            } else if let Some(taken) = self.takes(i, &l, in_time)? {
+                match taken {
+                    Taken::Waits => continue,
+                    Taken::Yes(code) => {
+                        self.learn(i, code)?;
+                        if !self.holding {
+                            self.entries[i].wishes.push_front(Wish::Change(Change::Redeem(code), None));
+                        }
+                        continue;
+                    }
+                    Taken::No => {}
+                }
             } else {
                 let task = self.entries[i].tasks.iter().find(|t| t.order.hash == l.hash);
                 // Ohne Auftrag kam der Stand von der Gegenseite, unsere Datei war alt. Vielleicht
@@ -650,6 +696,7 @@ impl Run<'_> {
                 }
             }
             self.parked.iter_mut().for_each(|p| drop(p.remove(&l.hash)));
+            self.note_refusal(i, &l.hash);
             self.entries[i].wishes.push_front(Wish::Change(Change::Reject(l.hash), None));
         }
         Ok(())
@@ -668,12 +715,17 @@ impl Run<'_> {
         if !self.hosting || !has_room(self.entries[i].passed(), self.round.passing, share) {
             return Ok(false);
         }
+        // Ohne Päckchen könnte es der Empfänger nicht annehmen, und es muss dorthin mit.
+        let is_direct = self.is_direct(&order);
+        if is_direct && (!self.has_parcel(&order.hash) || self.is_tired(i, &order)) {
+            return Ok(false);
+        }
         let way_out = |i: usize| self.entries[i].channel.as_ref().map_or(0, Channel::way_out);
         let fits = |w: &Way| {
             let (here, now, delay) = (way_out(i) + way_out(w.entry), self.clock_now(), self.params.channel_delay);
             // Ein Umzug kostet nichts: Es bleibt das Geld desselben Kunden.
             let moves = w.hosts == 0 && l.amount >= order.amount && self.is_move(i, w.entry, &l.hash) && order.is_timely(l, 0, now, here, delay);
-            w.entry != i && (moves || order.is_safe(l, w.hosts, now, here, delay)) && self.can_lock(w.entry, cost(order.amount, w.hosts)) && (w.hosts == 0 || self.leaves_room(i, w.entry))
+            w.entry != i && (!is_direct || self.entries[w.entry].boxes) && (moves || order.is_safe(l, w.hosts, now, here, delay)) && self.can_lock(w.entry, cost(order.amount, w.hosts)) && (w.hosts == 0 || self.leaves_room(i, w.entry))
         };
         let Some(way) = self.ways(&order.to, &l.hash).into_iter().find(fits) else { return Ok(false) };
         // Erst merken, dann weiterreichen: Nach einem Absturz dazwischen geht sie zurück.
@@ -709,7 +761,7 @@ impl Run<'_> {
     /// Hebt eine Zahlung auf, deren Empfänger bei uns Kunde ist, aber gerade nicht da.
     fn park(&mut self, i: usize, hash: &Hash) -> bool {
         let Some(order) = self.entries[i].tasks.iter().find(|t| t.order.hash == *hash).map(|t| t.order) else { return false };
-        if !self.hosting || !self.has_time(i, hash) {
+        if !self.hosting || !self.has_time(i, hash) || self.is_direct(&order) {
             return false;
         }
         let Some(first) = self.recipient(&order.to, hash) else { return false };
@@ -760,7 +812,8 @@ impl Run<'_> {
     /// und Gebühr.
     pub(super) fn on_the_way(&self) -> Vec<(u64, u64)> {
         let watched = |hash: &Hash| self.payments.iter().any(|p| p.invoice.hash == *hash && p.reply.is_some());
-        let own = |e: &Entry| e.tasks.iter().filter(|t| t.own && !watched(&t.order.hash)).map(|t| t.order).collect::<Vec<_>>();
+        // Zahlungen an eine Adresse stehen bei den Aufträgen, siehe `show_sends`.
+        let own = |e: &Entry| e.tasks.iter().filter(|t| t.own && !watched(&t.order.hash) && !self.is_sending(&t.order.hash)).map(|t| t.order).collect::<Vec<_>>();
         let sum = |e: &Entry, o: &Order| Some((o.amount, e.locks().find(|l| l.hash == o.hash)?.amount - o.amount));
         self.entries.iter().flat_map(|e| own(e).iter().filter_map(|o| sum(e, o)).collect::<Vec<_>>()).collect()
     }
@@ -820,6 +873,7 @@ impl Run<'_> {
         let used: HashSet<Hash> = busy.flat_map(|e| e.locks().map(|l| l.hash).chain(e.tasks.iter().map(|t| t.order.hash))).collect();
         let own: HashSet<Hash> = self.payments.iter().map(|p| p.invoice.hash).collect();
         self.recipients.retain(|_, (hash, _)| used.contains(hash) || own.contains(hash));
+        self.forget_parcels(&used);
         for i in self.round.busy.clone() {
             let Some(channel) = self.entries[i].channel.as_mut().filter(|c| c.is_settled()) else { continue };
             // Von der Platte verschwinden sie mit dem nächsten Speichern.
@@ -834,7 +888,7 @@ impl Run<'_> {
         let friend = self.is_friend(i);
         let e = &mut self.entries[i];
         (e.host, e.friend) = (Some(number).filter(|n| *n != self.atlas.id), friend);
-        (self.advertised, self.surveyed) = (None, (0, vec![]));
+        (self.advertised, self.surveyed, self.direct.stocked_at) = (None, (0, vec![]), 0);
         Ok(())
     }
 
@@ -979,8 +1033,9 @@ mod tests {
     fn every_host_earns_something() {
         assert_eq!(cost(1_000_000, 0), 1_000_000);
         assert_eq!(cost(250_000_000, 1), 250_125_000);
-        // Ab 100 Marbles wird es nicht mehr teurer.
-        assert_eq!([100, 101, 2_000_000].map(|n| cost(n * COIN, 1) - n * COIN), [MAX_FEE; 3]);
+        // Ab 10 Marbles wird es nicht mehr teurer.
+        assert_eq!(cost(10 * COIN - 2_000, 1), 10 * COIN - 2_000 + MAX_FEE - 1);
+        assert_eq!([10, 11, 2_000_000].map(|n| cost(n * COIN, 1) - n * COIN), [MAX_FEE; 3]);
         for n in 1..=MAX_HOSTS {
             assert!(cost(1, n) > cost(1, n - 1));
         }

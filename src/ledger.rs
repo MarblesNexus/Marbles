@@ -409,20 +409,25 @@ impl Ledger {
         Ok(hex::encode(tx.encode()))
     }
 
-    /// Neuer Adressvorrat von `signer`. `more`: hinter den vorhandenen, sonst statt ihrer.
-    fn stock(&mut self, seal: &str, addresses: &[&str], more: bool) -> Result<String, String> {
-        let (seal, addresses) = signer::read_stock(seal, addresses)?;
-        if more {
-            return self.book()?.append(&addresses, seal).map(|()| String::new());
-        }
-        if addresses.first() != Some(&self.wallet()?.address) {
+    /// Mehr Adressen von `signer`, siehe `Book::fill`.
+    fn stock_more(&mut self, seal: &str, rows: &[&str]) -> Result<String, String> {
+        let (seal, rows) = (signer::read_seal(seal)?, signer::read_rows(rows)?);
+        self.book()?.adopt(&rows, seal).map(|()| String::new())
+    }
+
+    /// Ganz neuer Adressvorrat von `signer`.
+    fn stock_new(&mut self, seals: [&str; 2], rows: &[&str]) -> Result<String, String> {
+        let ([seal, old_seal], rows) = ([signer::read_seal(seals[0])?, signer::read_seal(seals[1])?], signer::read_rows(rows)?);
+        if rows.first().map(|r| r.short) != Some(self.wallet()?.address) {
             return Err("Die Adressen gehören zu einer anderen Wallet".into());
         }
         let next = self.book().map_or(0, |b| b.next());
-        let mut book = Book::with_stock(&self.wallet_path, addresses, seal).ok_or("Adressen unbrauchbar")?;
+        let mut book = Book::with_stock(&self.wallet_path, &rows, seal).ok_or("Adressen unbrauchbar")?;
         book.skip_to(next);
+        // Schon vor der Suche, denn die speichert unterwegs: Eine fremde Datei soll vorher zur Seite.
+        book.save_both(old_seal).map_err(|e| e.to_string())?;
         book.scan(&self.chain)?;
-        book.save().map_err(|e| e.to_string())?;
+        book.save_both(old_seal).map_err(|e| e.to_string())?;
         let text = format!("{} Adressen, Kette bis Höhe {} durchsucht", book.len(), self.chain.height());
         let low = book.is_low();
         self.activity = Activity::default();
@@ -453,6 +458,8 @@ impl Ledger {
             ["coins"] => self.coins(),
             ["waiting"] => self.waiting(),
             ["address"] => self.book().map(|b| b.receive()).map(|a| self.show(&a)),
+            // Nur zum Testen: Noch nimmt kein Vermittler ein Postfach an.
+            ["address", "long", host] if self.chain.params.name == "regtest" => self.long_address(host),
             ["address", "new"] => self.new_address(),
             ["address", "list"] => self.address_list(),
             // Eine leichte Wallet fragt für das eine das Netz und für das andere nicht.
@@ -466,8 +473,8 @@ impl Ledger {
             ["pending", id] => self.pending(id),
             ["submit", raw] => self.submit(raw),
             ["insist", raw] => self.insist(raw),
-            ["stock-more", seal, addresses @ ..] => self.stock(seal, addresses, true),
-            ["stock-new", seal, addresses @ ..] => self.stock(seal, addresses, false),
+            ["stock-more", seal, rows @ ..] => self.stock_more(seal, rows),
+            ["stock-new", seal, old, rows @ ..] => self.stock_new([seal, old], rows),
             ["shared"] => self.shared_list(),
             _ => return contacts::command(&self.dir, self.chain.params.address_prefix, words),
         })
@@ -511,7 +518,7 @@ impl Ledger {
             }
         }
         lines.extend(activity::tell(&history, &judge));
-        lines.extend(contacts::unpaid(&self.dir, self.chain.params.address_prefix)?.iter().map(|a| format!("unpaid {}", self.show(a))));
+        lines.extend(contacts::unpaid(&self.dir, self.chain.params.address_prefix)?.iter().map(|to| format!("unpaid {}", to.encode(self.chain.params.address_prefix))));
         for a in self.accounts()? {
             let b = balance(&self.chain, &self.pool, [a.address()]);
             lines.push(format!("shared {} {} {} {}", self.show(&a.address()), a.required, a.members().len(), b.spendable));
@@ -543,6 +550,13 @@ impl Ledger {
         let address = book.new_receive()?;
         book.save().map_err(|e| e.to_string())?;
         Ok(self.show(&address))
+    }
+
+    fn long_address(&mut self, host: &str) -> Result<String, String> {
+        let host = hex::decode(host).ok().and_then(|h| h.try_into().ok()).ok_or("unlesbare Anfrage")?;
+        let prefix = self.chain.params.address_prefix;
+        let to = self.book()?.receive_long(vec![host]).ok_or("Dafür fehlt noch das Passwort: marbles wallet-refill")?;
+        Ok(to.encode(prefix))
     }
 
     fn balance(&mut self) -> Result<String, String> {
@@ -621,7 +635,7 @@ impl Ledger {
         file.write_all(&data)?;
         // Sonst kann nach einem Stromausfall eine leere Datei den Platz der alten einnehmen.
         file.sync_all()?;
-        std::fs::rename(tmp, &self.pending_path)?;
+        crate::contacts::move_over(&tmp, &self.pending_path)?;
         (self.unsaved, self.own_unsaved) = (None, false);
         Ok(())
     }

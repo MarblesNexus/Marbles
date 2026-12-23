@@ -156,10 +156,10 @@ fn is_human(text: &str) -> bool {
     let plain = plain.trim();
     let first = plain.split(' ').next().unwrap_or_default();
     // Zeilen und Befehle zwischen App und Kern, Dateien, Bezeichner.
-    const LINES: [&str; 36] = [
+    const LINES: [&str; 39] = [
         "chain", "balance", "receive", "wait", "entry", "move", "unpaid", "shared", "synced", "peers", "mining", "hint", "funds", "submit", "pending", "send",
         "speedup", "create", "mine", "check-words", "check-address", "check-password", "parse-amount", "contact-add", "contact-remove", "address", "generate",
-        "wort", "neuer", "neue", "warn", "info", "good", "instant-load", "instant-unload", "instant-auto",
+        "wort", "neuer", "neue", "warn", "info", "good", "instant-load", "instant-unload", "instant-auto", "instant", "note", "instant-receive",
     ];
     if NO.contains(&plain) || LINES.contains(&first) && !["neue Adresse", "neuer Kontakt"].contains(&plain) {
         return false;

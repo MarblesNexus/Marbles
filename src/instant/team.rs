@@ -824,7 +824,7 @@ pub(super) mod tests {
 
     /// Eine Gruppe mit einem Mitglied, fertig auf der Platte. Liefert auch die Einzahlung.
     pub fn alone(vault: &mut Vault, wallet: &Wallet, who: Bytes32, channel: &mut Channel, at: OutPoint, height: u64) -> (Seat, TxOutput) {
-        let (nonce, payout) = (who, wallet.address_at(0));
+        let (nonce, payout) = (who, wallet.address());
         let member = Member { output: channel.deposit(), code: channel.code().unwrap() };
         let tree = Tree::new(team_key(wallet, &nonce).id(), &[member]).unwrap();
         let seat = Seat::new(at, tree.output(), tree.way(0).0, height);
@@ -917,7 +917,7 @@ pub(super) mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         crate::wallet::WalletFile::create(&dir.join("wallet.txt"), PASSWORD).unwrap();
         let wallet = crate::wallet::WalletFile::open(&dir.join("wallet.txt")).unwrap().unlock(PASSWORD).unwrap();
-        let opening = |n: u8| Opening::new(&[n; 32], wallet.address_at(0));
+        let opening = |n: u8| Opening::new(&[n; 32], wallet.address());
         let (mut host, _) = seat_channel(&params, opening(1), opening(2), 5 * COIN, COIN);
         let at = OutPoint { txid: Hash([7; 32]), index: 1 };
         let mut vault = Vault::open(&dir).unwrap();
@@ -925,7 +925,7 @@ pub(super) mod tests {
         let mut raw = vec![];
         seat.put(&mut raw);
         assert_eq!(Seat::read(&mut Reader::new(&raw)), Ok(seat.clone()));
-        let entry = || Entry { channel: Some(seat_channel(&params, opening(1), opening(2), 5 * COIN, COIN).0), seat: Some(seat.clone()), ..Entry::new([3; 32], [4; 32], wallet.address_at(0), None, 1) };
+        let entry = || Entry { channel: Some(seat_channel(&params, opening(1), opening(2), 5 * COIN, COIN).0), seat: Some(seat.clone()), ..Entry::new([3; 32], [4; 32], wallet.address(), None, 1) };
         vault.commit().unwrap();
         let mut entries = [entry()];
         let teams = load(&vault, &wallet, &mut entries).unwrap();

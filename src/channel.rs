@@ -26,7 +26,7 @@
 
 use crate::conditions::{
     ADDRESS_VERSION, ChannelState, Condition, Fixed, KeyId, Part, Update, address_beside, address_of, address_through, assemble, assemble_at,
-    check_update_part, fingerprint, part, part_at, path_to, submitted, unlock_size, update_in, update_part,
+    check_update_part, fingerprint, part, part_at, path_to, secrets_in, submitted, unlock_size, update_in, update_part,
 };
 use crate::codec::{DecodeError, Reader};
 use crate::coins::{point_bytes, read_point};
@@ -79,6 +79,12 @@ pub fn hop(delay: u32) -> u64 {
 /// etwas hinterherhinken.
 pub fn last_call(delay: u32) -> u64 {
     way_out_of_group(delay) + 5 * MARGIN
+}
+
+/// So lange dauert es höchstens, bis eine sofortige Zahlung über einen Vermittler zurück ist, wenn sich niemand mehr rührt:
+/// Erst läuft sie ab, dann schließt die Wallet den Kanal von selbst (`must_close_early`), und dann kommt der Weg hinaus.
+pub fn back_by(delay: u32) -> u64 {
+    last_call(delay) + hop(delay) + MARGIN + way_out_of_group(delay)
 }
 
 /// So lange hebt ein Vermittler eine Zahlung zusätzlich auf, wenn der Empfänger seine App gerade
@@ -1213,6 +1219,12 @@ impl Channel {
         let spend = tx.spend(&self.params, &[coin]);
         tx.unlocks = vec![assemble_at(&cleared, &path, &[code], None, vec![part_at(&cleared, &path, &self.key, &spend)?])];
         Ok(tx)
+    }
+
+    /// Nahm hier jemand mit dem Räumungscode alles? Dann galt am Ende kein Stand, auch wenn vorher einer eingereicht war.
+    pub(crate) fn was_swept(&self, seen: &[Transaction]) -> bool {
+        let mut codes = seen.iter().flat_map(|tx| &tx.unlocks).flat_map(|u| secrets_in(u));
+        self.terms.code.is_some_and(|hash| codes.any(|code| sha256(&code) == hash))
     }
 
     /// Räumt den ausgeklappten Kanal selbst, solange noch niemand einen Stand eingereicht hat.

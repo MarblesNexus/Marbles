@@ -267,6 +267,10 @@ impl Run<'_> {
 
     /// Der Hinweis auf den neuen Weg ist gelesen.
     pub(super) fn noted(&mut self) -> Fatal {
+        if self.direct.aged && !self.pocket.failed {
+            self.is_aged(false);
+            return Ok(());
+        }
         // Der Hinweis auf den neuen Weg kommt nur einmal, danach darf ein anderer erscheinen.
         self.pocket.hushed = !self.pocket.failed && self.pocket.plan.is_some();
         self.pocket.failed = false;
@@ -316,6 +320,7 @@ impl Run<'_> {
         let away = live().filter_map(|e| e.away.filter(|_| e.print.is_some() && e.is_live())).min();
         let note = match () {
             () if self.pocket.failed => "failed",
+            () if self.direct.aged => "copy",
             () if self.pocket.leaving.is_some() => "-",
             () if !self.pocket.hushed && away.is_some_and(|since| self.height >= since + delay) && !live().any(Entry::is_ready) => "away",
             () if order.is_some() => "-",

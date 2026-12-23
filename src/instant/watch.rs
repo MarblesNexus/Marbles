@@ -199,8 +199,15 @@ impl Run<'_> {
         let channel = self.entries[i].channel.as_mut().expect("eben gefunden");
         let Some(guard) = reveal(&channel.mark(), blob).filter(|g| g.number() > channel.state().number) else { return Ok(()) };
         // Prüft beide Unterschriften. Die Antwort wäre für die Gegenseite, nicht für den Wächter.
+        let had = channel.state().number;
         if channel.handle(guard.newest()).is_err() {
             return Ok(());
+        }
+        let is_aged = channel.state().number > had + 1;
+        // Genau wie bei `Newest` von der Gegenseite, sonst hielte `finish_tasks` ihre Zahlungen für zurückgekommen.
+        self.lose_track(i)?;
+        if is_aged {
+            self.is_aged(true);
         }
         self.save(i)?;
         // Mit der Gegenseite von vorn abgleichen.

@@ -2028,7 +2028,7 @@ pub mod control {
     }
 
     pub(super) fn clean_up(dir: &Path) -> io::Result<()> {
-        match std::fs::remove_file(dir.join(transport::FILE)) {
+        match crate::contacts::patiently(|| std::fs::remove_file(dir.join(transport::FILE))) {
             Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         }
@@ -2111,7 +2111,8 @@ mod local {
     pub fn listen(path: &Path) -> io::Result<(Listener, Secret)> {
         let listener = Listener::bind((Ipv4Addr::LOCALHOST, 0))?;
         let secret = random()?;
-        std::fs::write(path, format!("{} {}", listener.local_addr()?.port(), hex::encode(secret)))?;
+        let text = format!("{} {}", listener.local_addr()?.port(), hex::encode(secret));
+        crate::contacts::patiently(|| std::fs::write(path, &text))?;
         Ok((listener, secret))
     }
 
@@ -2223,6 +2224,38 @@ mod tests {
         let fair: Vec<_> = (0..56).map(|id| (id, group(id as u8))).collect();
         assert_eq!(crowded_out(&fair, &group(99)), None, "sind alle verschieden, bleibt jeder");
         assert_eq!(crowded_out(&[], &group(1)), None);
+    }
+
+    /// Nach einem harten Ende liegt die Datei noch da, und beim nächsten Start liest sie gerade ein Virenscanner. Die Node lief
+    /// dann, war aber nicht zu erreichen, und die App zeigte kein Guthaben.
+    #[cfg(windows)]
+    #[test]
+    fn a_reader_does_not_make_the_node_deaf() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("marbles-deaf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(local::FILE);
+        // Andere dürfen mitlesen, aber weder schreiben noch löschen.
+        let hold = || std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        let let_go_later = |file| std::thread::spawn(move || (std::thread::sleep(Duration::from_millis(300)), drop(file)));
+
+        std::fs::write(&path, "1 alt").unwrap();
+        let file = hold();
+        assert_eq!(std::fs::remove_file(&path).unwrap_err().raw_os_error(), Some(32), "die Datei ist wirklich gesperrt");
+        let free = let_go_later(file);
+        control::clean_up(&dir).unwrap();
+        assert!(!path.exists());
+        free.join().unwrap();
+
+        std::fs::write(&path, "1 alt").unwrap();
+        let file = hold();
+        assert_eq!(std::fs::write(&path, "x").unwrap_err().raw_os_error(), Some(32));
+        let free = let_go_later(file);
+        let (listener, secret) = local::listen(&path).unwrap();
+        free.join().unwrap();
+        let node = std::thread::spawn(move || local::welcome(&mut listener.accept().unwrap().0, &secret).is_ok());
+        assert!(local::connect(&path).is_ok() && node.join().unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

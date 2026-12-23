@@ -126,7 +126,9 @@ struct Entry: Identifiable, Equatable {
     /// Was man über sie wissen sollte, gleiche Auswahl wie `words::about` im Kern.
     var about: Phrase {
         if txid.hasPrefix("quick-") { return .aboutInstant }
-        if isHeld { return .aboutHeld }
+        if txid.hasPrefix("held-") { return .aboutHeld }
+        if txid.hasPrefix("lock-") { return state.level == .warn ? .aboutLeaving : .aboutLocked }
+        if txid.hasPrefix("lost-") { return .aboutUnclear }
         if height == nil { return kind == .received ? .aboutArriving : .aboutLeaving }
         if kind == .own { return .aboutOwn }
         if state.level == .good { return .aboutSafe }
@@ -140,12 +142,21 @@ struct Entry: Identifiable, Equatable {
     /// Nicht, wenn sie auf den Empfänger wartet. Wie `words::can_speed_up` im Kern.
     var canSpeedUp: Bool { height == nil && kind != .received && !isHeld }
 
-    /// Hebt ein Vermittler sie auf, bis der Empfänger da ist?
-    var isHeld: Bool { txid.hasPrefix("held-") }
+    /// Liegt sie bei einem Vermittler oder ist sie sonst in keinem Block zu erwarten? Wie `words::is_held` im Kern.
+    var isHeld: Bool { txid.hasPrefix("held-") || txid.hasPrefix("lock-") }
+
+    /// Ging sie über Marble Run? Wie `words::is_quick` im Kern.
+    var isQuick: Bool { txid.hasPrefix("quick-") || txid.hasPrefix("lost-") }
+
+    /// Worauf sie ohne Block wartet, wie `words::waits_for` im Kern.
+    var waitsFor: String {
+        if txid.hasPrefix("held-") { return tr("wartet auf den Empfänger") }
+        return txid.hasPrefix("lock-") ? tr("noch nicht angekommen") : tr("wartet auf den nächsten Block")
+    }
 
     /// Für alle, die es genau wissen wollen. `tip` ist der neueste Block.
     func depth(_ tip: Int) -> String? {
-        guard let height, !txid.hasPrefix("quick-"), minedCount == nil else { return nil }
+        guard let height, !isQuick, minedCount == nil else { return nil }
         let n = max(1, tip + 1 - height)
         return n == 1 ? tr("1 Bestätigung, Block {}", height) : tr("{} Bestätigungen, Block {}", n, height)
     }
@@ -159,15 +170,20 @@ enum Phrase: String, CaseIterable {
     case vault = "VAULT", runReady = "RUN_READY", runEmpty = "RUN_EMPTY", runComing = "RUN_COMING", runLeaving = "RUN_LEAVING", runOffline = "RUN_OFFLINE", runMissing = "RUN_MISSING"
     case load = "LOAD", loadAuto = "LOAD_AUTO", unload = "UNLOAD", unloadPart = "UNLOAD_PART", unloadAlone = "UNLOAD_ALONE", room = "ROOM", noRoom = "NO_ROOM"
     case instantOpen = "INSTANT_OPEN", instantLocked = "INSTANT_LOCKED"
-    case instantSearching = "INSTANT_SEARCHING", byBlock = "BY_BLOCK", byBlockFee = "BY_BLOCK_FEE", busy = "BUSY", collect = "COLLECT", hidden = "HIDDEN", notInstant = "NOT_INSTANT", updating = "UPDATING", paid = "PAID", bill = "BILL"
+    case instantSearching = "INSTANT_SEARCHING", byBlock = "BY_BLOCK", askBill = "ASK_BILL", byBlockFee = "BY_BLOCK_FEE", busy = "BUSY", collect = "COLLECT", hidden = "HIDDEN", notInstant = "NOT_INSTANT", updating = "UPDATING", paid = "PAID", bill = "BILL"
     case aboutArriving = "ABOUT_ARRIVING", aboutLeaving = "ABOUT_LEAVING", aboutReceived = "ABOUT_RECEIVED", aboutSent = "ABOUT_SENT"
     case aboutOwn = "ABOUT_OWN", aboutMined = "ABOUT_MINED", aboutSafe = "ABOUT_SAFE", aboutInstant = "ABOUT_INSTANT", held = "HELD", aboutHeld = "ABOUT_HELD"
+    case orVault = "OR_VAULT", orVaultAny = "OR_VAULT_ANY", orNothing = "OR_NOTHING", again = "AGAIN", moved = "MOVED", still = "STILL", notSent = "NOT_SENT", resend = "RESEND", unknown = "UNKNOWN", feeNow = "FEE_NOW"
+    case receiveNow = "RECEIVE_NOW", receiveShort = "RECEIVE_SHORT", receiveSwitch = "RECEIVE_SWITCH", aboutLocked = "ABOUT_LOCKED", aboutUnclear = "ABOUT_UNCLEAR"
 
     var text: String {
         guard let found = marbles_words(rawValue) else { return rawValue }
         defer { marbles_free(found) }
         return String(cString: found)
     }
+
+    /// Mit einem Betrag in der Lücke.
+    func text(_ amount: String) -> String { text.replacingOccurrences(of: "{}", with: amount) }
 }
 
 /// Urteil des Kerns: Stufe und Text.
@@ -282,7 +298,7 @@ enum Way: Equatable {
     var text: String {
         switch self {
         case .instant(let fee): tr("Kommt sofort an, über Marble Run. Maut: {} Marbles.", Money.text(fee))
-        case .fee(let fee, let busy): (busy ? Phrase.busy : .byBlockFee).text.replacingOccurrences(of: "{}", with: Money.text(fee))
+        case .fee(let fee, let busy): (busy ? Phrase.busy : .byBlockFee).text(Money.text(fee))
         case .block: Phrase.byBlock.text
         case .collect: Phrase.collect.text
         }
@@ -312,6 +328,69 @@ struct Bill: Identifiable, Equatable {
     init(code: String, units: UInt64) { (self.code, self.units) = (code, units) }
 }
 
+/// Eine geprüfte Zahlung an eine Adresse, aus der Antwort auf `check-pay`.
+struct Target: Identifiable, Equatable {
+    let address: String
+    let units: UInt64
+    let way: Way
+    /// Geht es sofort: Wie käme es sonst an? `nil`: gar nicht.
+    let vault: Way?
+    /// Mit einer Rechnung ginge es sofort.
+    let isFaster: Bool
+    /// Dorthin ist noch eine Zahlung offen.
+    let isAgain: Bool
+    /// Kennung dieser einen Zahlung, wenn es sofort geht. Der Kern bezahlt sie nur einmal.
+    let tag: String
+    var id: String { "\(address) \(units) \(tag)" }
+
+    init?(address: String, answer: String) {
+        let words = answer.split(separator: " ")
+        guard words.count > 2, words[0] == "address", let units = UInt64(words[1]) else { return nil }
+        (self.address, self.units, way) = (address, units, Way(words[2]))
+        vault = words.first { $0.hasPrefix("vault:") }.map { Way($0.dropFirst(6)) }
+        (isFaster, isAgain) = (words.contains("bill"), words.contains("again"))
+        tag = words.first { $0.hasPrefix("tag:") }.map { String($0.dropFirst(4)) } ?? ""
+    }
+
+    var isInstant: Bool { if case .instant = way { true } else { false } }
+
+    /// `free`: So viel darf ohne Passwort hinaus.
+    func asks(free: UInt64) -> Bool { !isInstant || units > free }
+
+    var line: String { isInstant ? "send-now \(tag) \(address) \(Money.plain(units)) \(isAgain ? "again" : "once")" : vaultLine }
+    var vaultLine: String { "send \(address) \(Money.plain(units))" }
+    /// Was dasteht, wenn es gleich aus dem Tresor gehen soll.
+    var vaultAbout: String? { vault.map { $0.text + (isAgain ? "\n\n" + Phrase.again.text : "") } }
+    /// So viel Netzgebühr steht im Fenster. Ist sie noch nicht bekannt, fragt der Kern nach, bevor er etwas aus dem Tresor schickt.
+    var most: UInt64? {
+        guard isInstant else { return nil }
+        if case .fee(let fee, _) = vault { return fee }
+        return 0
+    }
+
+    var about: String {
+        var parts = [way.text]
+        if isInstant {
+            switch vault {
+            case .fee(let fee, _): parts.append(Phrase.orVault.text(Money.text(fee)))
+            case nil: parts.append(Phrase.orNothing.text)
+            default: parts.append(Phrase.orVaultAny.text)
+            }
+        }
+        if isFaster { parts.append(Phrase.askBill.text) }
+        if isAgain { parts.append(Phrase.again.text) }
+        return parts.joined(separator: "\n\n")
+    }
+}
+
+/// Eine Zahlung, bei der der Nutzer etwas entscheiden kann.
+struct Order: Identifiable, Equatable {
+    enum State: String { case back, stuck, unclear }
+    let id: String
+    let state: State
+    let text: String
+}
+
 /// Hier gibt es neue Versionen, wie `words::SITE` im Kern.
 let site = URL(string: "https://marbles.nexus")!
 
@@ -323,6 +402,11 @@ struct Snapshot: Equatable {
     var maturing: UInt64 = 0
     var pending: UInt64 = 0
     var address = ""
+    /// Kommt an `address` Geld sofort an, steht hier ihre kurze Form.
+    var short: String?
+    /// Soll es sofort ankommen? `nil`: Das ist hier nicht zu wählen.
+    var reach: Bool?
+    var orders: [Order] = []
     var entries: [Entry] = []
     /// Alles je Geminte, wie `words::Mined` im Kern. Unter `entries` steht davon eine Zeile je Tag.
     var mined = Mined()
@@ -381,6 +465,11 @@ struct Snapshot: Equatable {
             case "chain": height = int(1)
             case "balance": (available, maturing, pending) = (units(1), units(2), units(3))
             case "receive": address = word(1)
+            case "short": short = word(1)
+            case "reach": reach = word(1) == "on"
+            case "order":
+                guard let state = Order.State(rawValue: word(2)) else { continue }
+                orders.append(Order(id: word(1), state: state, text: words.dropFirst(3).joined(separator: " ")))
             case "mined": mined = Mined(count: int(1), sum: units(2), height: int(3), amount: units(4), nextHeight: int(5), nextAmount: units(6), wait: int(7))
             case "peers": peers = int(1)
             case "mining": (threads, rate) = (int(1), int(2))
@@ -458,9 +547,11 @@ enum Money {
     }
 }
 
-/// Eine Adresse in zwei Zeilen. Von selbst umbrochen bekäme sie einen falschen Bindestrich.
+/// Eine Adresse in zwei Zeilen, eine lange in vier. Von selbst umbrochen bekäme sie einen falschen Bindestrich.
 func twoLines(_ address: String) -> String {
-    address.prefix((address.count + 1) / 2) + "\n" + address.suffix(address.count / 2)
+    let (all, lines) = (Array(address), address.count > 100 ? 4 : 2)
+    let width = max(1, (all.count + lines - 1) / lines)
+    return stride(from: 0, to: all.count, by: width).map { String(all[$0..<min($0 + width, all.count)]) }.joined(separator: "\n")
 }
 
 func hex(_ text: String) -> String {

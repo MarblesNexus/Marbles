@@ -41,14 +41,19 @@ fn main() {
         // MinGW: alles fest einbinden, unter Windows gibt es diese Bibliotheken nicht.
         ("windows", "gnu") => {
             let compiler = env::var("CXX_x86_64_pc_windows_gnu").unwrap_or("x86_64-w64-mingw32-g++".to_string());
-            for name in ["libstdc++.a", "libwinpthread.a"] {
+            // Zig bringt seine eigene Bibliothek mit und bindet sie immer fest ein.
+            let is_zig = env::var_os("CARGO_ZIGBUILD_ZIG_PATH").is_some() || compiler.contains("zigcxx");
+            if is_zig {
+                println!("cargo:rustc-link-lib=dylib=c++");
+            }
+            for name in ["libstdc++.a", "libwinpthread.a"].iter().filter(|_| !is_zig) {
                 let found = std::process::Command::new(&compiler).arg(format!("-print-file-name={name}")).output();
                 let path = found.expect("MinGW fehlt").stdout;
                 let path = std::path::PathBuf::from(String::from_utf8_lossy(&path).trim());
                 println!("cargo:rustc-link-search=native={}", path.parent().expect("Pfad").display());
+                let lib = name.trim_start_matches("lib").trim_end_matches(".a");
+                println!("cargo:rustc-link-lib=static:-bundle={lib}");
             }
-            println!("cargo:rustc-link-lib=static:-bundle=stdc++");
-            println!("cargo:rustc-link-lib=static:-bundle=winpthread");
         },
         ("windows", _) => println!("cargo:rustc-link-lib=dylib=msvcrt"),
         _ => println!("cargo:rustc-link-lib=dylib=stdc++"),

@@ -8,10 +8,11 @@
 //! genauso sicher wie ein neues. Adressen stehen offen auf der Platte: Zum Minen
 //! und für das Guthaben ist kein Passwort nötig, nur zum Bezahlen.
 
-use crate::book::{Book, MINING};
+use crate::book::{Book, Form, MINING, Own, Row};
 use crate::chain::{Chain, Utxo};
-use crate::conditions::{Condition, KeyId, address_of, unlock, unlock_size};
+use crate::conditions::{Condition, KeyId, address_of, fingerprint, unlock, unlock_size};
 use crate::crypto::{Address, Hash, KeyPair, SCHEME_ML_DSA_65, SCHEME_SLH_DSA_128S, tagged_hash};
+use crate::mailbox::{self, Card, Host, Mailbox, Recipient};
 use crate::mempool::{CALM, MAX_TX_SIZE, Mempool, fee_at, min_fee};
 use crate::params::{MAX_MONEY, Params};
 use crate::shared::Member;
@@ -24,6 +25,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use zeroize::Zeroizing;
@@ -37,6 +39,8 @@ type Seed = Zeroizing<[u8; 32]>;
 pub(crate) const SEARCH: &str = "search";
 
 pub(crate) const NOT_ENOUGH: &str = "nicht genug verfügbares Guthaben (inklusive Gebühr)";
+/// Das Guthaben, das in die Zahlung muss, ist nicht zu haben. Nie durch ein anderes ersetzen, siehe `Funds::must`.
+pub(crate) const NO_PLEDGE: &str = "Das vorgemerkte Guthaben ist nicht verfügbar";
 
 /// Woran wir eben erzeugte Wörter erkennen, bis daraus eine Wallet wird. Zu ihnen kann es
 /// noch keine Kanäle geben.
@@ -291,6 +295,14 @@ pub trait Funds {
     fn rate(&self) -> u64 {
         CALM
     }
+    /// Dieses Guthaben muss die Zahlung ausgeben. So schließen sich zwei auf der Kette gegenseitig aus.
+    fn must(&self) -> Option<OutPoint> {
+        None
+    }
+    /// Dieses hält ein Auftrag fest. Andere nehmen es nur, wenn es sonst nicht reicht.
+    fn avoids(&self, _: &OutPoint) -> bool {
+        false
+    }
 }
 
 impl Funds for Chain {
@@ -336,28 +348,49 @@ const MAX_EXTRA: usize = 20;
 
 /// Womit eine Zahlung bezahlt wird.
 struct Choice {
-    coins: Vec<(u32, Coin)>,
+    coins: Vec<(Own, Coin)>,
     /// Wechselgeld, 0 für keins.
     change: u64,
     fee: u64,
 }
 
-/// Sucht Guthaben aus `sources` für `amount`. `unlock`: Größe einer Freigabe.
-fn choose(chain: &impl Funds, pool: &Mempool, sources: impl IntoIterator<Item = (u32, Address)>, unlock: usize, amount: u64) -> Result<Choice, String> {
+/// Größe einer Freigabe je Form. Bei jeder Wallet gleich, deshalb braucht es dafür keine Geheimnisse.
+fn unlock_sizes(key: Key) -> [usize; 2] {
+    let any = |scheme, salt| Condition { salt, ..Condition::keys(1, vec![KeyId { scheme, hash: Hash::default() }]) };
+    [None, Some(Hash::default())].map(|salt| {
+        unlock_size(&[any(SCHEME_ML_DSA_65, salt), any(SCHEME_SLH_DSA_128S, Some(Hash::default()))], key as usize)
+    })
+}
+
+/// Sucht Guthaben aus `sources` für `amount`, ausgegeben mit `key`.
+fn choose(chain: &impl Funds, pool: &Mempool, sources: impl IntoIterator<Item = (Own, Address)>, key: Key, amount: u64) -> Result<Choice, String> {
+    let sources: Vec<_> = sources.into_iter().collect();
+    match choose_from(chain, pool, &sources, key, amount, true) {
+        Err(why) if why == NOT_ENOUGH => choose_from(chain, pool, &sources, key, amount, false),
+        found => found,
+    }
+}
+
+/// `spares`: ohne das, was ein Auftrag festhält.
+fn choose_from(chain: &impl Funds, pool: &Mempool, sources: &[(Own, Address)], key: Key, amount: u64, spares: bool) -> Result<Choice, String> {
     if amount == 0 || amount > MAX_MONEY {
         return Err("ungültiger Betrag".into());
     }
     let rate = chain.rate();
+    let sizes = unlock_sizes(key);
+    let unlock = |own: &Own| sizes[own.form as usize];
     let sum = |coins: &[Coin]| coins.iter().map(|(_, o)| o.amount).sum::<u64>();
-    let mut groups: Vec<(u32, Vec<Coin>)> = vec![];
-    for (i, address) in sources {
+    let mut groups: Vec<(Own, Vec<Coin>)> = vec![];
+    let must = chain.must();
+    for (i, address) in sources.iter().copied() {
         let usable = |(at, u): (OutPoint, Utxo)| {
-            (is_mature(chain, &u) && !pool.is_spent(&at)).then_some((at, u.output))
+            let is_free = Some(at) == must || !(spares && chain.avoids(&at));
+            (is_mature(chain, &u) && !pool.is_spent(&at) && is_free).then_some((at, u.output))
         };
         let mut coins: Vec<Coin> = chain.utxos_of(address).into_iter().filter_map(usable).collect();
         // Was weniger wert ist als seine eigene Gebühr, hilft nicht.
         coins.retain(|(_, o)| o.amount > fee_at(rate, INPUT_SIZE, 0, 0));
-        if sum(&coins) > fee_at(rate, unlock + INPUT_SIZE, 0, 0) {
+        if sum(&coins) > fee_at(rate, unlock(&i) + INPUT_SIZE, 0, 0) {
             coins.sort_by_key(|(_, o)| Reverse(o.amount));
             groups.push((i, coins));
         }
@@ -366,22 +399,21 @@ fn choose(chain: &impl Funds, pool: &Mempool, sources: impl IntoIterator<Item = 
     // sie zur selben Wallet gehört.
     groups.sort_by_key(|(_, coins)| Reverse(sum(coins)));
 
-    let size = |inputs: usize, unlocks: usize| {
-        TX_OVERHEAD + unlocks * unlock + inputs * INPUT_SIZE + 2 * OUTPUT_SIZE
-    };
+    // `unlocks`: alle Freigaben zusammen, in Bytes.
+    let size = |inputs: usize, unlocks: usize| TX_OVERHEAD + unlocks + inputs * INPUT_SIZE + 2 * OUTPUT_SIZE;
+    let weight = |open: &BTreeSet<Own>| open.iter().map(unlock).sum::<usize>();
     let cost = |inputs, unlocks| amount + fee_at(rate, size(inputs, unlocks), inputs, 2);
     // Nimmt der Reihe nach, bis es reicht. `Err(true)`: Es reichte, passt aber nicht hinein.
-    let gather = |order: &mut dyn Iterator<Item = (u32, Coin)>| {
+    let gather = |order: &mut dyn Iterator<Item = (Own, Coin)>| {
         let (mut total, mut coins, mut open) = (0u64, vec![], BTreeSet::new());
         for (i, coin) in order {
-            let more = usize::from(!open.contains(&i));
-            if size(coins.len() + 1, open.len() + more) > MAX_TX_SIZE {
+            open.insert(i);
+            if size(coins.len() + 1, weight(&open)) > MAX_TX_SIZE {
                 return Err(true);
             }
-            open.insert(i);
             total += coin.1.amount;
             coins.push((i, coin));
-            if total >= cost(coins.len(), open.len()) {
+            if total >= cost(coins.len(), weight(&open)) {
                 return Ok((total, coins, open));
             }
         }
@@ -389,12 +421,18 @@ fn choose(chain: &impl Funds, pool: &Mempool, sources: impl IntoIterator<Item = 
     };
     // Zwei Reihenfolgen, die kleinere Zahlung gewinnt: Adresse für Adresse, oder die größten
     // Beträge zuerst. Sonst könnte jeder eine Adresse mit Kleinstbeträgen verstopfen.
-    let each = || groups.iter().flat_map(|(i, coins)| coins.iter().map(|c| (*i, *c)));
+    let all = || groups.iter().flat_map(|(i, coins)| coins.iter().map(|c| (*i, *c)));
+    let is_must = |(_, (at, _)): &(Own, Coin)| Some(*at) == must;
+    if must.is_some() && !all().any(|c| is_must(&c)) {
+        return Err(NO_PLEDGE.into());
+    }
+    // Was hinein muss, kommt in beiden zuerst.
+    let each = || all().filter(is_must).chain(all().filter(|c| !is_must(c)));
     let mut largest: Vec<_> = each().collect();
-    largest.sort_by_key(|(_, (_, o))| Reverse(o.amount));
+    largest.sort_by_key(|c| (!is_must(c), Reverse(c.1.1.amount)));
     let found = [gather(&mut each()), gather(&mut largest.into_iter())];
     let is_full = found.contains(&Err(true));
-    let best = found.into_iter().flatten().min_by_key(|(_, coins, open)| size(coins.len(), open.len()));
+    let best = found.into_iter().flatten().min_by_key(|(_, coins, open)| size(coins.len(), weight(open)));
     let Some((mut total, mut coins, open)) = best else {
         let full = "Guthaben liegt auf zu vielen Adressen, bitte in kleineren Beträgen senden";
         return Err(if is_full { full } else { NOT_ENOUGH }.into());
@@ -407,24 +445,20 @@ fn choose(chain: &impl Funds, pool: &Mempool, sources: impl IntoIterator<Item = 
     let mut left: Vec<_> = left.collect();
     left.sort_by_key(|(_, (_, o))| Reverse(o.amount));
     for (i, coin) in left.into_iter().take(MAX_EXTRA) {
-        if size(coins.len() + 1, open.len()) <= MAX_TX_SIZE {
+        if size(coins.len() + 1, weight(&open)) <= MAX_TX_SIZE {
             total += coin.1.amount;
             coins.push((i, coin));
         }
     }
-    let rest = total - cost(coins.len(), open.len());
-    // Kleinstbeträge wären beim Ausgeben teurer als ihr Wert.
-    let change = if rest > fee_at(rate, unlock + INPUT_SIZE, 0, 0) { rest } else { 0 };
+    let rest = total - cost(coins.len(), weight(&open));
+    // Kleinstbeträge wären beim Ausgeben teurer als ihr Wert. Wechselgeld liegt immer auf kurzen Adressen.
+    let change = if rest > fee_at(rate, unlock(&MINING) + INPUT_SIZE, 0, 0) { rest } else { 0 };
     Ok(Choice { coins, change, fee: total - amount - change })
 }
 
 /// Gebühr, die `Wallet::pay_from` mit dem Alltagsschlüssel zahlen würde. Braucht keine Geheimnisse.
-pub(crate) fn fee_for(chain: &impl Funds, sources: impl IntoIterator<Item = (u32, Address)>, amount: u64) -> Result<u64, String> {
-    // Nur die Größe zählt, und die ist bei jeder Wallet gleich.
-    let any = |scheme| Condition::keys(1, vec![KeyId { scheme, hash: Hash::default() }]);
-    let mut conditions = [any(SCHEME_ML_DSA_65), any(SCHEME_SLH_DSA_128S)];
-    conditions[1].salt = Some(Hash::default());
-    choose(chain, &Mempool::default(), sources, unlock_size(&conditions, 0), amount).map(|c| c.fee)
+pub(crate) fn fee_for(chain: &impl Funds, sources: impl IntoIterator<Item = (Own, Address)>, amount: u64) -> Result<u64, String> {
+    choose(chain, &Mempool::default(), sources, Key::Everyday, amount).map(|c| c.fee)
 }
 
 impl Wallet {
@@ -434,17 +468,23 @@ impl Wallet {
         Wallet { seed, backup }
     }
 
-    pub(crate) fn slot(&self, index: u32) -> Slot {
-        let everyday = KeyPair::ml_dsa(&derive(&self.seed, "marbles/wallet-key", index));
+    pub(crate) fn slot(&self, own: Own) -> Slot {
+        // Je Form eigene Schlüssel und ein eigenes Salz: Sonst verriete die eine Adresse beim Ausgeben die andere.
+        let (key, backup_salt, salt) = match own.form {
+            Form::Short => ("marbles/wallet-key", "marbles/wallet-backup-salt", None),
+            Form::Long => ("marbles/box-wallet-key", "marbles/box-backup-salt", Some(self.mailbox(own.index).salt())),
+        };
+        let everyday = KeyPair::ml_dsa(&derive(&self.seed, key, own.index));
         let mut conditions = [&everyday, &self.backup].map(|k| Condition::keys(1, vec![k.id()]));
+        conditions[0].salt = salt;
         // Der Ersatzweg ist bei jeder Zahlung als Hash sichtbar. Das Salz verhindert,
         // dass man daran mehrere Adressen einer Wallet erkennt.
-        conditions[1].salt = Some(Hash(*derive(&self.seed, "marbles/wallet-backup-salt", index)));
+        conditions[1].salt = Some(Hash(*derive(&self.seed, backup_salt, own.index)));
         Slot { everyday, conditions }
     }
 
-    pub fn address_at(&self, index: u32) -> Address {
-        address_of(&self.slot(index).conditions).expect("gültige Bedingungen")
+    pub fn address_at(&self, own: Own) -> Address {
+        address_of(&self.slot(own).conditions).expect("gültige Bedingungen")
     }
 
     /// Adresse für Belohnungen.
@@ -452,18 +492,53 @@ impl Wallet {
         self.address_at(MINING)
     }
 
-    /// Siegel über eine Adressliste. Nur mit dem Geheimnis zu erzeugen.
-    pub fn seal(&self, addresses: &[Address]) -> Hash {
-        let list: Vec<u8> = addresses.iter().flat_map(Address::to_bytes).collect();
-        let key = derive(&self.seed, "marbles/wallet-seal-key", 0);
-        tagged_hash("marbles/wallet-seal", &[&key[..], &tagged_hash("marbles/address-list", &[&list]).0])
+    /// Postfach der langen Adresse Nummer `index`.
+    pub(crate) fn mailbox(&self, index: u32) -> Mailbox {
+        Mailbox::new(&derive(&self.seed, "marbles/box-root", 0), index)
     }
 
-    /// Siegel über einen Kontakt, siehe `contacts::Known`.
-    pub fn seal_contact(&self, name: &str, address: &Address) -> Hash {
+    /// Damit weist sich der Besitzer dieses Postfachs beim Vermittler `host` aus.
+    pub(crate) fn box_owner(&self, index: u32, host: &Host) -> [u8; 32] {
+        mailbox::owner(&derive(&self.seed, "marbles/box-root", 0), index, host)
+    }
+
+    /// Beweist, dass dieses Postfach zur langen Adresse Nummer `index` gehört.
+    pub fn card(&self, index: u32) -> Card {
+        let slot = self.slot(Own::long(index));
+        Card::new(&self.mailbox(index), slot.everyday.id(), fingerprint(&slot.conditions[1]))
+    }
+
+    /// Beide Adressen zu jeder dieser Nummern.
+    pub fn rows(&self, numbers: Range<u32>) -> Vec<Row> {
+        let row = |i| Row { short: self.address_at(Own::short(i)), long: self.address_at(Own::long(i)), secret: self.mailbox(i).secret };
+        numbers.map(row).collect()
+    }
+
+    /// Siegel über den ganzen Adressvorrat. Nur mit dem Geheimnis zu erzeugen.
+    pub fn seal_rows(&self, rows: &[Row]) -> Hash {
+        self.seal_list("marbles/address-rows", rows.iter().flat_map(Row::to_bytes).collect())
+    }
+
+    /// Dasselbe für die Datei, die 0.7.3 liest.
+    pub fn seal_short(&self, addresses: &[Address]) -> Hash {
+        self.seal_list("marbles/address-list", addresses.iter().flat_map(Address::to_bytes).collect())
+    }
+
+    pub fn seal_old(&self, rows: &[Row]) -> Hash {
+        self.seal_short(&rows.iter().map(|r| r.short).collect::<Vec<_>>())
+    }
+
+    fn seal_list(&self, kind: &str, list: Vec<u8>) -> Hash {
+        let key = derive(&self.seed, "marbles/wallet-seal-key", 0);
+        tagged_hash("marbles/wallet-seal", &[&key[..], &tagged_hash(kind, &[&list]).0])
+    }
+
+    /// Siegel über einen Kontakt, siehe `contacts::Known`. Bei einer langen Adresse über den ganzen Text samt Vermittler.
+    pub fn seal_contact(&self, name: &str, to: &Recipient) -> Hash {
         let key = derive(&self.seed, "marbles/wallet-contact-key", 0);
         let name = tagged_hash("marbles/contact-name", &[name.to_lowercase().as_bytes()]);
-        tagged_hash("marbles/contact-seal", &[&key[..], &name.0, &address.to_bytes()])
+        let kind = if to.mailbox.is_some() { "marbles/contact-seal-long" } else { "marbles/contact-seal" };
+        tagged_hash(kind, &[&key[..], &name.0, &to.to_bytes()])
     }
 
     /// Geheimnis eines Kanals. `nonce` ist für jeden neu und zufällig.
@@ -519,13 +594,12 @@ impl Wallet {
         key: Key,
         chain: &impl Funds,
         pool: &Mempool,
-        sources: impl IntoIterator<Item = (u32, Address)>,
-        change: u32,
+        sources: impl IntoIterator<Item = (Own, Address)>,
+        change: Own,
         to: Address,
         amount: u64,
     ) -> Result<Transaction, String> {
-        let unlock = unlock_size(&self.slot(MINING).conditions, key as usize);
-        let Choice { coins, change: rest, .. } = choose(chain, pool, sources, unlock, amount)?;
+        let Choice { coins, change: rest, .. } = choose(chain, pool, sources, key, amount)?;
         let mut outputs = vec![TxOutput { amount, to }];
         if rest > 0 {
             let own = TxOutput { amount: rest, to: self.address_at(change) };
@@ -540,7 +614,7 @@ impl Wallet {
         &self,
         chain: &impl Funds,
         tx: &Transaction,
-        owners: &[u32],
+        owners: &[Own],
         change: usize,
         old_fee: u64,
     ) -> Result<Transaction, String> {
@@ -574,7 +648,7 @@ impl Wallet {
         &self,
         key: Key,
         chain: &impl Funds,
-        coins: &[(u32, Coin)],
+        coins: &[(Own, Coin)],
         outputs: Vec<TxOutput>,
     ) -> Result<Transaction, String> {
         let inputs = coins.iter().map(|(_, (at, _))| *at).collect();
@@ -627,32 +701,63 @@ mod tests {
     use super::*;
 
     /// Eine Wallet, auf deren Adressen Fremde Kleinstbeträge geschüttet haben.
-    fn dusted(wallet: &Wallet, real: &[(u32, u64)], dust: &[(u32, usize, u64)]) -> crate::signer::Purse {
+    fn dusted(wallet: &Wallet, real: &[(Own, u64)], dust: &[(Own, usize, u64)]) -> crate::signer::Purse {
         let mut coins = vec![];
-        let mut add = |i: u32, amount: u64| {
+        let mut add = |i: Own, amount: u64| {
             let n = coins.len() as u32;
             let at = OutPoint { txid: tagged_hash("test", &[&n.to_le_bytes()]), index: 0 };
             coins.push((at, Utxo { output: TxOutput { amount, to: wallet.address_at(i) }, height: 1, clock: 1, coinbase: false }));
         };
         real.iter().for_each(|(i, amount)| add(*i, *amount));
         dust.iter().for_each(|(i, n, amount)| (0..*n).for_each(|_| add(*i, *amount)));
-        crate::signer::Purse { params: Params::regtest(), height: 1000, clock: 1000, time: 0, rate: CALM, coins, unclear: vec![] }
+        crate::signer::Purse { params: Params::regtest(), height: 1000, clock: 1000, time: 0, rate: CALM, coins, unclear: vec![], must: None, avoid: Default::default() }
     }
 
     #[test]
     fn dust_from_strangers_does_not_lock_the_money() {
         const COIN: u64 = 100_000_000;
         let wallet = Wallet::from_seed(&[7; 32]);
-        let to = wallet.address_at(9);
-        let own: Vec<_> = (1..5).map(|i| (i, wallet.address_at(i))).collect();
-        let pay = |purse: &crate::signer::Purse, amount| wallet.pay_from(Key::Everyday, purse, &Mempool::default(), own.clone(), 8, to, amount);
-        let clean = dusted(&wallet, &[(1, 100 * COIN), (2, 50 * COIN)], &[]);
-        let attacked = dusted(&wallet, &[(1, 100 * COIN), (2, 50 * COIN)], &[(1, 3000, 40), (2, 3000, 40), (3, 3000, 40)]);
+        let (to, change) = (wallet.address_at(Own::short(9)), Own::short(8));
+        let [a, b, c] = [Own::short(1), Own::long(1), Own::long(3)];
+        let own = [a, b, c].map(|own| (own, wallet.address_at(own)));
+        let pay = |purse: &crate::signer::Purse, amount| wallet.pay_from(Key::Everyday, purse, &Mempool::default(), own, change, to, amount);
+        let clean = dusted(&wallet, &[(a, 100 * COIN), (b, 50 * COIN)], &[]);
+        let attacked = dusted(&wallet, &[(a, 100 * COIN), (b, 50 * COIN)], &[(a, 3000, 40), (b, 3000, 40), (c, 3000, 40)]);
         for amount in [COIN, 120 * COIN] {
             let usual = pay(&clean, amount).unwrap().encode().len();
             let tx = pay(&attacked, amount).unwrap_or_else(|e| panic!("{amount}: {e}")).encode().len();
             assert!(tx < usual * 5 / 4, "{amount}: {tx} statt {usual} Bytes");
         }
+    }
+
+    /// Zwei Zahlungen mit derselben Pflichtmünze können nicht beide gelten. Also darf sie nie fehlen, auch nicht, wenn
+    /// andere Guthaben bequemer wären.
+    #[test]
+    fn a_pledged_coin_is_always_in_and_others_leave_it_alone() {
+        const COIN: u64 = 100_000_000;
+        let wallet = Wallet::from_seed(&[7; 32]);
+        let [a, b, c] = [Own::short(1), Own::long(1), Own::long(3)];
+        let own = [a, b, c].map(|own| (own, wallet.address_at(own)));
+        let mut purse = dusted(&wallet, &[(a, 50 * COIN), (b, 2 * COIN), (c, 30 * COIN)], &[]);
+        let pay = |purse: &crate::signer::Purse, amount| {
+            wallet.pay_from(Key::Everyday, purse, &Mempool::default(), own, Own::short(8), wallet.address_at(Own::short(9)), amount)
+        };
+        for at in purse.coins.iter().map(|(at, _)| *at).collect::<Vec<_>>() {
+            purse.must = Some(at);
+            for amount in [COIN, 40 * COIN, 75 * COIN] {
+                assert!(pay(&purse, amount).unwrap().inputs.contains(&at), "{amount}");
+            }
+        }
+        purse.must = Some(OutPoint { txid: Hash([9; 32]), index: 0 });
+        assert_eq!(pay(&purse, COIN).unwrap_err(), NO_PLEDGE, "kein Ersatz");
+
+        // Andere Zahlungen meiden sie, solange es ohne geht.
+        let big = purse.coins[0].0;
+        (purse.must, purse.avoid) = (None, [big].into());
+        assert!(!pay(&purse, 31 * COIN).unwrap().inputs.contains(&big));
+        assert!(pay(&purse, 40 * COIN).unwrap().inputs.contains(&big));
+        purse.must = Some(big);
+        assert!(pay(&purse, COIN).unwrap().inputs.contains(&big), "der Auftrag selbst darf");
     }
 
     /// Was der Nutzer vor dem Senden sieht, zahlt er auch, bei jedem Andrang. Und mehr als die
@@ -661,16 +766,17 @@ mod tests {
     fn the_shown_fee_is_the_paid_fee() {
         const COIN: u64 = 100_000_000;
         let wallet = Wallet::from_seed(&[7; 32]);
-        let own: Vec<_> = (1..5).map(|i| (i, wallet.address_at(i))).collect();
-        let mut purse = dusted(&wallet, &[(1, 3 * COIN), (2, 2 * COIN), (3, 2 * COIN)], &[(1, 5, 200_000)]);
+        let [a, b, c] = [Own::short(1), Own::long(1), Own::long(3)];
+        let own = [a, b, c].map(|own| (own, wallet.address_at(own)));
+        let mut purse = dusted(&wallet, &[(a, 3 * COIN), (b, 2 * COIN), (c, 2 * COIN)], &[(a, 5, 200_000)]);
         let mut usual = 0;
         for (rate, times) in [(CALM, 1), (5 * CALM, 5), (64 * CALM, 64), (u64::MAX, 64), (0, 1)] {
             purse.rate = rate;
             for (n, amount) in [COIN, 4 * COIN, 6 * COIN].into_iter().enumerate() {
-                let tx = wallet.pay_from(Key::Everyday, &purse, &Mempool::default(), own.clone(), 8, wallet.address_at(9), amount).unwrap();
+                let tx = wallet.pay_from(Key::Everyday, &purse, &Mempool::default(), own, Own::short(8), wallet.address_at(Own::short(9)), amount).unwrap();
                 let brought: u64 = tx.inputs.iter().map(|at| purse.utxo(at).unwrap().output.amount).sum();
                 let fee = brought - tx.outputs.iter().map(|o| o.amount).sum::<u64>();
-                assert_eq!(fee_for(&purse, own.clone(), amount).unwrap(), fee, "{rate} {amount}");
+                assert_eq!(fee_for(&purse, own, amount).unwrap(), fee, "{rate} {amount}");
                 let least = min_fee(tx.encode().len(), tx.inputs.len(), tx.outputs.len());
                 assert!((least * times..least * times + 5 * times).contains(&fee), "{rate} {amount}: {fee} statt {}", least * times);
                 if (rate, n) == (CALM, 0) {
@@ -680,6 +786,31 @@ mod tests {
         }
         assert!((5_000..8_000).contains(&usual), "{usual}");
         assert_eq!(fee_for(&purse, own, 8 * COIN), Err(NOT_ENOUGH.into()));
+    }
+
+    /// Nichts an der einen Adresse verrät die andere derselben Nummer. Und die kurze ist noch genau die von 0.7.3.
+    #[test]
+    fn both_forms_of_a_number_share_nothing() {
+        let wallet = Wallet::from_seed(&[7; 32]);
+        for i in [0, 1, 700] {
+            let [short, long] = [Own::short(i), Own::long(i)].map(|own| wallet.slot(own));
+            assert_ne!(short.everyday.public, long.everyday.public);
+            assert!(short.conditions[0].salt.is_none() && long.conditions[0].salt.is_some());
+            assert_ne!(short.conditions[1].salt, long.conditions[1].salt);
+            for way in [0, 1] {
+                assert_ne!(fingerprint(&short.conditions[way]), fingerprint(&long.conditions[way]));
+            }
+            assert_eq!(unlock_sizes(Key::Everyday), [&short, &long].map(|s| unlock_size(&s.conditions, 0)));
+            assert_eq!(unlock_sizes(Key::Backup), [&short, &long].map(|s| unlock_size(&s.conditions, 1)));
+        }
+        let hex = |own| hex::encode(wallet.address_at(own).hash);
+        // Die ersten vier Werte stammen aus 0.7.3. Ändert sich hier etwas, findet niemand mehr sein Geld.
+        assert_eq!(hex(Own::short(0)), "99c1e147bb57eca3a20e181676e3d54f5ad213b96c9173890d44919068b2d548");
+        assert_eq!(hex(Own::short(1)), "03ff182d30248ec5844180538735337baa5bbb79b744c7126a34e1f257bcd98c");
+        let own = [0, 1].map(|i| wallet.address_at(Own::short(i)));
+        assert_eq!(wallet.seal_short(&own).to_string(), "5bc77e0cb8af5aaddc1853ea0566445e20c341b5653d34cbe5bdb156347659be");
+        assert_eq!(wallet.seal_contact("Max", &own[1].into()).to_string(), "5ace582c6dd8c6e1f150f3a716247c22e7861e371b07927253d5f0f8e2fa57e9");
+        assert_eq!(hex(Own::long(1)), "bb20713ac025788460024d7eb5778875acca02a79630f15229365ac02af202cd");
     }
 
     #[test]

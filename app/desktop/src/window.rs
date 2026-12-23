@@ -1,6 +1,6 @@
 //! Alle Schirme der App und was ihre Knöpfe tun.
 
-use crate::core::{Answer, Core, Entry, Kind, Payee, Reply, Run, Snapshot, Way, ago, money, now, plain, short};
+use crate::core::{Answer, Core, Entry, Kind, Payee, Reply, Run, Snapshot, Target, Way, ago, money, now, plain, short};
 use crate::look::{BLUE, GREEN, Icon, Look, ORANGE, RED, VIOLET, area, bold, card, colorful, curve, icon, input, notice, qr, strong, text, two_lines};
 use crate::marbles::Marbles;
 use eframe::egui::*;
@@ -52,6 +52,8 @@ enum Goal {
     Bill,
     SpeedUp,
     Refill,
+    /// Eine zurückgekommene Zahlung aus dem Tresor.
+    Order,
     /// Marble Run entsperren, aufladen oder auszahlen.
     Instant,
 }
@@ -65,10 +67,14 @@ pub struct Sheet {
     about: String,
     action: &'static str,
     line: String,
+    /// So viel Netzgebühr hat der Nutzer gesehen. Steht im Befehl vor dem Passwort. `None`: Der Befehl braucht das nicht.
+    most: Option<u64>,
     goal: Goal,
     password: Secret,
     /// Kleine Beträge gehen sofort ohne Passwort.
     asks: bool,
+    /// Statt sofort gleich aus dem Tresor: der Befehl und was dann dasteht.
+    other: Option<(String, String)>,
     problem: Option<String>,
     busy: bool,
 }
@@ -76,15 +82,35 @@ pub struct Sheet {
 impl Sheet {
     fn new(title: String, text: &str, action: &'static str, line: String, goal: Goal) -> Self {
         let password = Secret::default();
-        Sheet { title, text: text.into(), address: None, about: String::new(), action, line, goal, password, asks: true, problem: None, busy: false }
+        Sheet { title, text: text.into(), address: None, about: String::new(), action, line, most: None, goal, password, asks: true, other: None, problem: None, busy: false }
     }
 
-    pub fn payment(address: &str, units: u64, way: Way, name: Option<String>, save: Option<String>) -> Self {
-        let title = trf!("{} Marbles senden?", money(units));
+    /// `free`: So viel darf ohne Passwort hinaus.
+    pub fn payment(to: &Target, free: u64, name: Option<String>, save: Option<String>) -> Self {
+        let Target { address, units, way, .. } = to;
+        let title = trf!("{} Marbles senden?", money(*units));
         let text = name.map_or(tr("An diese Adresse:").into(), |n| trf!("An {}:", n));
-        let line = format!("send {address} {}", plain(units));
+        let mut line = format!("send {address} {}", plain(*units));
         let goal = Goal::Payment { address: address.into(), save };
-        Sheet { address: Some(address.into()), about: way.text(), ..Sheet::new(title, &text, tr("Jetzt senden"), line, goal) }
+        let mut about = vec![way.text()];
+        let again = || to.again.then(|| tr(words::AGAIN).into());
+        let (mut asks, mut other, mut most) = (true, None, None);
+        if let Way::Instant(_) = way {
+            about.push(match to.vault {
+                Some(Way::Fee(fee, _)) => words::fill(words::OR_VAULT, &[&money(fee)]),
+                Some(_) => tr(words::OR_VAULT_ANY).into(),
+                None => tr(words::OR_NOTHING).into(),
+            });
+            let now = format!("send-now {} {address} {} {}", to.tag, plain(*units), if to.again { "again" } else { "once" });
+            let slow = std::mem::replace(&mut line, now);
+            other = to.vault.map(|way| (slow, [way.text()].into_iter().chain(again()).collect::<Vec<_>>().join("\n\n")));
+            // Ist die Gebühr noch nicht bekannt, fragt der Kern nach, bevor er etwas aus dem Tresor schickt.
+            most = Some(if let Some(Way::Fee(fee, _)) = to.vault { fee } else { 0 });
+            asks = *units > free;
+        }
+        about.extend(to.bill.then(|| tr(words::ASK_BILL).into()));
+        about.extend(again());
+        Sheet { address: Some(address.into()), about: about.join("\n\n"), asks, other, most, ..Sheet::new(title, &text, tr("Jetzt senden"), line, goal) }
     }
 
     fn unlock() -> Self {
@@ -163,6 +189,8 @@ pub struct Window {
     has_asked: bool,
     pub bill: Option<(u64, String)>,
     pub shift: Option<Move>,
+    /// Zeigt unter „Empfangen“ die kurze Adresse statt der für sofort.
+    pub wants_short: bool,
     /// Hier steht die Murmel zwischen Tresor und Marble Run, solange etwas unterwegs ist.
     rolled: Option<(bool, f32)>,
     /// Das Kreuz wurde geklickt, während das Mining läuft.
@@ -221,6 +249,7 @@ impl Window {
             has_asked: false,
             bill: None,
             shift: None,
+            wants_short: false,
             rolled: None,
             closing: false,
             busy: false,
@@ -247,7 +276,9 @@ impl Window {
     }
 
     fn say(&mut self, text: impl Into<String>, good: bool) {
-        self.note = Some(Note { text: text.into(), good, until: Instant::now() + Duration::from_secs(5) });
+        let text = text.into();
+        let until = Instant::now() + Duration::from_secs(4 + text.len() as u64 / 20);
+        self.note = Some(Note { text, good, until });
     }
 
     fn mine(&self, threads: usize) {
@@ -318,17 +349,23 @@ impl Window {
             Reply::Bill(units, Ok(bill)) => (self.bill, self.request) = (Some((units, bill)), String::new()),
             Reply::Bill(_, Err(e)) => self.say(e, false),
             Reply::Addresses(list) => list.err().into_iter().for_each(|e| self.say(e, false)),
-            Reply::Payment(Ok(Payee::Address(address, units, way))) => {
-                let name = self.contacts.iter().find(|(a, _)| *a == address).map(|(_, n)| n.clone());
+            Reply::Payment(Ok(Payee::Address(to))) => {
+                let name = self.contacts.iter().find(|(a, _)| *a == to.address).map(|(_, n)| n.clone());
                 let typed = self.send.name.trim();
                 let save = (self.send.save && name.is_none() && !typed.is_empty()).then(|| typed.to_string());
-                let mut sheet = Sheet::payment(&address, units, way, name, save);
-                if self.view.unpaid.contains(&address) {
+                let mut sheet = Sheet::payment(&to, self.view.instant.free, name, save);
+                if self.view.unpaid.contains(&to.address) {
                     sheet.text += &format!(" {}", tr(words::FIRST_PAYMENT));
                 }
                 self.sheet = Some(sheet);
             }
             Reply::Payment(Err(e)) => self.send.problem = Some(e),
+            Reply::Resend(order, Ok(fee)) => {
+                let fee = fee.parse().unwrap_or(0);
+                let sheet = Sheet::new(tr("Aus dem Tresor senden").into(), &order.text, tr("Jetzt senden"), format!("order-send {}", order.id), Goal::Order);
+                self.sheet = Some(Sheet { about: words::fill(words::RESEND, &[&money(fee)]), most: Some(fee), ..sheet });
+            }
+            Reply::Resend(_, Err(e)) => self.say(e, false),
             Reply::Signed(answer) => self.signed(answer),
             Reply::Updated(Ok(_)) => RESTART.store(true, Ordering::Relaxed),
             Reply::Updated(Err(e)) => {
@@ -352,6 +389,11 @@ impl Window {
                 (sheet.asks, sheet.problem) = (true, Some(tr(words::NOT_INSTANT).into()));
                 return;
             }
+            // Auch hier ist nichts bezahlt. Das Fenster nennt die Gebühr, der nächste Druck stimmt ihr zu.
+            Ok(done) if let Some(fee) = done.strip_prefix("fee ").and_then(|fee| fee.parse().ok()) => {
+                (sheet.most, sheet.problem) = (Some(fee), Some(words::fill(words::FEE_NOW, &[&money(fee)])));
+                return;
+            }
             Ok(done) => done,
             Err(e) => {
                 sheet.problem = Some(e);
@@ -362,7 +404,8 @@ impl Window {
             Some(Goal::Payment { address, save }) => {
                 self.send = SendForm::default();
                 self.tab = Tab::Overview;
-                self.say(tr(words::SENT), true);
+                let (text, good) = words::sent(&done);
+                self.say(text, good);
                 if let Some(name) = save {
                     self.command(format!("contact-add {address} {name}"), "");
                 }
@@ -371,6 +414,10 @@ impl Window {
                 self.send = SendForm::default();
                 self.tab = Tab::Overview;
                 self.say(tr(words::paid(&done)), true);
+            }
+            Some(Goal::Order) => {
+                let (text, good) = words::sent(&done);
+                self.say(text, good);
             }
             Some(Goal::Instant) => self.shift = None,
             Some(Goal::SpeedUp) => self.say(tr(words::SPED_UP), true),
@@ -678,6 +725,7 @@ impl Window {
 
     fn overview(&mut self, ui: &mut Ui) {
         let v = self.view.clone();
+        self.orders(ui);
         self.run_note(ui);
         card(ui, |ui| {
             ui.horizontal_top(|ui| {
@@ -853,26 +901,65 @@ impl Window {
         }
     }
 
-    /// Ein Hinweis zu Marble Run: umgestiegen, zu viel, nicht erreichbar oder gescheitert.
+    /// Zahlungen an eine Adresse, die nicht einfach ankamen. Was daraus wird, entscheidet der Nutzer.
+    fn orders(&mut self, ui: &mut Ui) {
+        for order in self.view.orders.clone() {
+            card(ui, |ui| {
+                ui.label(&order.text);
+                ui.horizontal(|ui| {
+                    let may_send = order.state != "unclear";
+                    if may_send && ui.button(tr("Aus dem Tresor senden")).clicked() {
+                        let order = order.clone();
+                        self.core.run(move |s| {
+                            let fee = s.call(&format!("order-fee {}", order.id));
+                            Reply::Resend(order, fee)
+                        });
+                    }
+                    let drop = if may_send { tr("Verwerfen") } else { tr("Verstanden") };
+                    if order.state != "stuck" && ui.button(drop).clicked() {
+                        self.view.orders.retain(|o| o.id != order.id);
+                        self.command(format!("order-drop {}", order.id), "");
+                    }
+                });
+            });
+        }
+    }
+
+    /// Ein Hinweis zu Marble Run: aufladen, zu viel, nicht erreichbar oder gescheitert.
     fn run_note(&mut self, ui: &mut Ui) {
         let Some((name, units, about)) = self.view.run.note.clone() else { return };
         card(ui, |ui| {
             ui.label(&about);
             ui.horizontal(|ui| {
-                if units > 0 && ui.button(tr("In den Tresor holen")).clicked() {
-                    self.shift = Some(Move::new(true, units, false));
+                let is_offer = name == "offer";
+                let go = if is_offer { tr("Aufladen") } else { tr("In den Tresor holen") };
+                if units > 0 && ui.button(go).clicked() {
+                    self.shift = Some(Move::new(!is_offer, units, false));
                 }
                 let done = match name.as_str() {
                     "much" => tr("So lassen"),
                     "away" => tr("Noch warten"),
+                    "offer" => tr("Nicht jetzt"),
                     _ => tr("Verstanden"),
                 };
                 if ui.button(done).clicked() {
                     self.view.run.note = None;
-                    self.command("instant-noted".into(), "");
+                    self.command(if is_offer { "instant-later" } else { "instant-noted" }.into(), "");
                 }
             });
         });
+    }
+
+    /// Soll Geld an die eigene Adresse sofort ankommen?
+    fn reach_switch(&mut self, ui: &mut Ui) {
+        let Some(mut is_on) = self.view.reach else { return };
+        ui.add_space(6.0);
+        if ui.checkbox(&mut is_on, tr("Geld sofort empfangen")).changed() {
+            self.view.reach = Some(is_on);
+            self.command(format!("instant-receive {}", if is_on { "on" } else { "off" }), "");
+        }
+        ui.weak(tr(words::RECEIVE_SWITCH));
+        ui.add_space(6.0);
     }
 
     fn hide_switch(&mut self, ui: &mut Ui) {
@@ -918,9 +1005,20 @@ impl Window {
 
     fn receive_page(&mut self, ui: &mut Ui) {
         let bill = self.bill.clone();
-        ui.weak(if bill.is_some() { tr(words::BILL) } else { tr(words::RECEIVE) });
+        let short_one = self.view.short.clone().filter(|_| bill.is_none());
+        let is_now = short_one.is_some() && !self.wants_short;
+        ui.weak(match () {
+            () if bill.is_some() => tr(words::BILL).into(),
+            () if is_now => words::fill(words::RECEIVE_NOW, &[&short(self.view.instant.room)]),
+            () if short_one.is_some() => tr(words::RECEIVE_SHORT).into(),
+            () => tr(words::RECEIVE).to_string(),
+        });
         ui.add_space(6.0);
-        let address = bill.as_ref().map_or_else(|| self.view.address.clone(), |(_, code)| code.clone());
+        let address = match (&bill, &short_one) {
+            (Some((_, code)), _) => code.clone(),
+            (_, Some(brief)) if !is_now => brief.clone(),
+            _ => self.view.address.clone(),
+        };
         if self.code.as_ref().is_none_or(|(a, _)| *a != address) {
             self.code = Some((address.clone(), qr(ui.ctx(), &address)));
         }
@@ -938,7 +1036,7 @@ impl Window {
                     None => ui.label(text(two_lines(&address), 14.0)),
                 };
                 ui.add_space(8.0);
-                let width = 320.0;
+                let width = if short_one.is_some() { 440.0 } else { 320.0 };
                 ui.allocate_ui(vec2(width, 38.0), |ui| {
                     ui.horizontal(|ui| {
                         let copy = if bill.is_some() { tr("Rechnung kopieren") } else { tr("Adresse kopieren") };
@@ -953,6 +1051,9 @@ impl Window {
                         } else if ui.button(tr("Neue Adresse")).clicked() {
                             self.command("address new".into(), tr("Neue Adresse. Die alte gehört weiter dir"));
                         }
+                        if short_one.is_some() && ui.link(if is_now { tr("Kurze Adresse") } else { tr("Sofort-Adresse") }).clicked() {
+                            self.wants_short = is_now;
+                        }
                     });
                 });
             });
@@ -961,7 +1062,9 @@ impl Window {
             ui.weak(tr(words::NO_ROOM));
         }
         if self.view.is_instant() && bill.is_none() {
-            ui.weak(words::fill(words::ROOM, &[&short(self.view.instant.room)]));
+            if short_one.is_none() {
+                ui.weak(words::fill(words::ROOM, &[&short(self.view.instant.room)]));
+            }
             card(ui, |ui| {
                 ui.label(strong(tr("Bestimmten Betrag anfordern"), 14.0));
                 ui.horizontal(|ui| {
@@ -979,6 +1082,9 @@ impl Window {
                     }
                 });
             });
+        }
+        if bill.is_none() {
+            self.reach_switch(ui);
         }
         if bill.is_none() && ui.link(tr("Für deinen Vermittler: 30 Adressen kopieren")).clicked() {
             self.core.run(|s| Reply::Addresses(s.call("address list")));
@@ -1088,18 +1194,18 @@ impl Window {
                     ui.label(text(brief, 12.0).weak()).on_hover_text(two_lines(&address));
                 });
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if self.removing.as_ref() == Some(&name) {
+                    if self.removing.as_ref() == Some(&address) {
                         if ui.button(tr("Behalten")).clicked() {
                             self.removing = None;
                         }
                         if ui.button(strong(tr("Wirklich löschen"), 14.0).color(RED)).clicked() {
-                            self.command(format!("contact-remove {name}"), tr("Kontakt gelöscht"));
+                            self.command(format!("contact-remove {address}"), tr("Kontakt gelöscht"));
                             self.removing = None;
                         }
                         return;
                     }
                     if ui.button(tr("Löschen")).clicked() {
-                        self.removing = Some(name.clone());
+                        self.removing = Some(address.clone());
                     }
                     if ui.button(tr("Kopieren")).clicked() {
                         ui.ctx().copy_text(address.clone());
@@ -1245,17 +1351,24 @@ impl Window {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let ready = (!sheet.asks || !sheet.password.is_empty()) && !sheet.busy;
                 if self.look.button(ui, sheet.action, ready).clicked() || enter && ready {
-                    (sheet.busy, sheet.problem) = (true, None);
-                    let line = Zeroizing::new(if sheet.asks { format!("{} {}", sheet.line, *hex(&sheet.password)) } else { sheet.line.clone() });
+                    // Ein zweiter Weg daneben könnte zweimal zahlen.
+                    (sheet.busy, sheet.problem, sheet.other) = (true, None, None);
+                    let most = sheet.most.map_or(String::new(), |fee| format!(" {fee}"));
+                    let line = Zeroizing::new(if sheet.asks { format!("{}{most} {}", sheet.line, *hex(&sheet.password)) } else { format!("{}{most}", sheet.line) });
                     sheet.password = Secret::default();
                     let job = move |s: &Session| Reply::Signed(s.call(&line));
                     match sheet.goal {
-                        Goal::Payment { .. } | Goal::Bill | Goal::Instant => self.core.run_aside(job),
+                        Goal::Payment { .. } | Goal::Bill | Goal::Order | Goal::Instant => self.core.run_aside(job),
                         _ => self.core.run(job),
                     }
                 }
                 if ui.add_enabled(!sheet.busy, Button::new(tr("Abbrechen"))).clicked() {
                     close = true;
+                }
+                if !sheet.busy && let Some((line, about)) = &sheet.other && ui.link(tr("Lieber gleich aus dem Tresor")).clicked() {
+                    // Dafür braucht es immer das Passwort.
+                    (sheet.line, sheet.about, sheet.asks, sheet.most) = (line.clone(), about.clone(), true, None);
+                    (sheet.other, sheet.problem) = (None, None);
                 }
                 if sheet.busy {
                     ui.spinner();
@@ -1397,9 +1510,8 @@ fn row(ui: &mut Ui, e: &Entry, tip: u64) -> bool {
     icon(ui.painter(), circle, sign, color);
     let weak = ui.visuals().weak_text_color();
     let normal = ui.visuals().text_color();
-    let waiting = if e.is_held() { tr("wartet auf den Empfänger") } else { tr("wartet auf den nächsten Block") };
-    let when = e.block.map_or(waiting.into(), |(_, time)| ago(time));
-    let when = if e.txid.starts_with("quick-") { format!("{when} · Marble Run") } else { when };
+    let when = e.block.map_or(tr(words::waits_for(&e.txid)).into(), |(_, time)| ago(time));
+    let when = if e.is_quick() { format!("{when} · Marble Run") } else { when };
     let when = text(when, 12.0).color(weak);
     let (words, checks, more) = words::split_state(&e.state.1);
     let tone = if matches!(e.state.0, Level::Warn | Level::Bad) { ORANGE } else { weak };
@@ -1434,7 +1546,7 @@ fn row(ui: &mut Ui, e: &Entry, tip: u64) -> bool {
         if !more.is_empty() {
             ui.label(more);
         }
-        if let Some((height, _)) = e.block.filter(|_| !e.txid.starts_with("quick-") && words::mined_count(&e.txid).is_none()) {
+        if let Some((height, _)) = e.block.filter(|_| !e.is_quick() && words::mined_count(&e.txid).is_none()) {
             ui.weak(match words::confirmations(height, tip) {
                 1 => trf!("1 Bestätigung, Block {}", height),
                 n => trf!("{} Bestätigungen, Block {}", n, height),

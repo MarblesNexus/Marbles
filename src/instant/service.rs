@@ -7,17 +7,19 @@
 
 use super::post::{Sender, post};
 use super::vault::Vault;
+use super::direct::{self, Click, Tag};
 use super::{Entry, Event, HEADER, Run, Wallets, paid, seal, serve};
 use crate::channel::{Channel, Locked};
 use crate::codec::Reader;
 use crate::dial::Links;
 use crate::params::{COIN, Params};
 use crate::wallet::Wallet;
+use crate::words;
 use std::path::PathBuf;
 use std::sync::mpsc::{RecvTimeoutError, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 
 pub type Reply = Result<String, String>;
@@ -30,6 +32,9 @@ const MAX_HISTORY: usize = 500;
 /// Die Sperre einer Zahlung kann länger dauern. Dann weiß es der Verlauf.
 const PATIENCE: Duration = Duration::from_secs(45);
 const QUICK: Duration = Duration::from_secs(20);
+const SOON: Duration = Duration::from_secs(8);
+/// Antwort, wenn der Dienst zu lange schweigt. Vielleicht zahlt er noch.
+const UNKNOWN: &str = "unknown";
 /// Antwort, wenn nichts bezahlt wurde und der Weg über die Kette frei ist.
 pub const USE_CHAIN: &str = "chain";
 
@@ -40,6 +45,21 @@ pub enum Ask {
     /// Käme eine Zahlung auf diese Rechnung gerade durch?
     Quote(String),
     Pay(String),
+    /// Wie käme so viel an dieser Adresse an?
+    Reach(String, u64),
+    /// Aus diesem Fenster sofort an diese Adresse, sonst mit höchstens dieser Netzgebühr aus dem Tresor. `true`: auch wenn
+    /// dorthin schon etwas läuft.
+    Send(Tag, String, u64, bool, Option<u64>),
+    /// Eine zurückgekommene Zahlung aus dem Tresor schicken, mit höchstens dieser Netzgebühr.
+    SendAgain(String, u64),
+    /// Was das kosten würde.
+    ResendFee(String),
+    /// Sie nicht mehr senden, oder: gelesen, dass sie ungeklärt ist.
+    Drop(String),
+    /// Soll Geld an die eigene Adresse sofort ankommen?
+    Receiving(bool),
+    /// Die lange Form dieser eigenen Adresse.
+    Front(String),
     /// Bei diesen Vermittlern aufladen, siehe `pocket`.
     Keep(Vec<String>),
     /// So viel aufladen, oder auszahlen.
@@ -58,8 +78,15 @@ pub enum Ask {
 
 /// Eigene Zahlungen über Kanäle, neueste zuletzt.
 pub(super) struct History {
-    /// Zeit, eingehend?, Betrag, Gebühr.
+    /// Zeit, eingehend?, Betrag, Gebühr. Bei einem Eingang steht statt der Gebühr, wie viele weitere darin stecken.
     list: Vec<(u64, bool, u64, u64)>,
+}
+
+/// Darunter ist ein Eingang klein.
+const SMALL: u64 = COIN / 10;
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
 }
 
 const HISTORY: &[u8] = b"marbles-history-v1";
@@ -80,8 +107,26 @@ impl History {
     }
 
     pub fn add(&mut self, vault: &mut Vault, wallet: &Wallet, incoming: bool, amount: u64, fee: u64) {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs());
-        self.list.push((now, incoming, amount, fee));
+        self.list.push((now(), incoming, amount, fee));
+        self.save(vault, wallet);
+    }
+
+    /// Ein Eingang ohne Rechnung. Kleine vom selben Tag teilen sich eine Zeile, sonst verdrängte jemand mit Kleinstbeträgen alles
+    /// andere aus dem Verlauf.
+    pub fn add_small(&mut self, vault: &mut Vault, wallet: &Wallet, amount: u64) {
+        const DAY: u64 = 86_400;
+        let is_small = |amount: u64, more: u64| amount < SMALL * (more + 1);
+        let today = |&&mut (time, incoming, sum, more): &&mut (u64, bool, u64, u64)| incoming && time / DAY == now() / DAY && is_small(sum, more);
+        match self.list.iter_mut().rev().find(today).filter(|_| is_small(amount, 0)) {
+            Some(line) => (line.0, line.2, line.3) = (now(), line.2 + amount, line.3 + 1),
+            None => self.list.push((now(), true, amount, 0)),
+        }
+        // Die neueste steht hinten.
+        self.list.sort_by_key(|l| l.0);
+        self.save(vault, wallet);
+    }
+
+    fn save(&mut self, vault: &mut Vault, wallet: &Wallet) {
         self.list.drain(..self.list.len().saturating_sub(MAX_HISTORY));
         let mut b = (self.list.len() as u32).to_le_bytes().to_vec();
         for (time, incoming, amount, fee) in &self.list {
@@ -120,6 +165,16 @@ impl Run<'_> {
             Ask::Noted => self.noted().map(|()| Ok(String::new()))?,
             Ask::TurnOff => self.turn_off()?,
             Ask::Find(codes) => self.find(&codes).map(|new| if new { "new" } else { "" }.into()),
+            Ask::Reach(to, amount) => self.reach(&to, amount),
+            Ask::Send(tag, to, amount, again, vault) => match self.send_to(&to, amount, again, Click::new(Some(tag), vault, Some(reply.clone())))? {
+                Ok(()) => return Ok(()),
+                Err(why) => Err(why),
+            },
+            Ask::SendAgain(id, most) => self.send_by_chain(&id, most)?,
+            Ask::ResendFee(id) => self.resend_fee(&id),
+            Ask::Drop(id) => self.drop_sending(&id)?,
+            Ask::Receiving(on) => Ok(self.switch_receiving(on)),
+            Ask::Front(short) => self.front(&short)?,
             // Antwort kommt, wenn die Zahlung angekommen oder zurück ist.
             Ask::Pay(text) => match self.pay_invoice(&text, Some(reply.clone())) {
                 Ok(()) => return Ok(()),
@@ -152,11 +207,13 @@ impl Run<'_> {
         };
         let theirs: u64 = live().filter(|e| e.is_open()).filter_map(|e| e.channel.as_ref()).map(|c| c.state().balance[1 - c.me()]).max().unwrap_or(0);
         let mut text = format!(
-            "state {state}\nbalance {}\nopening {}\nclosing {}\nreceive {theirs}\nnear {}",
+            "state {state}\nbalance {}\nopening {}\nclosing {}\nreceive {theirs}\nnear {}\nsend {}",
             mine(&stays),
             mine(&|e| opening(e)),
             mine(&|e| ending(e)),
-            mine(&Entry::is_ready)
+            mine(&Entry::is_ready),
+            // Eine Zahlung geht durch einen einzigen Kanal.
+            live().filter(|e| e.is_ready()).filter_map(|e| e.channel.as_ref()).map(Channel::balance).max().unwrap_or(0)
         );
         text += &format!("\nrun {}", self.show([mine(&|e| opening(e)), mine(&|e| ending(e))]));
         // Unsere Einzahlungen und Auszahlungen: Das Geld wechselt nur den Platz.
@@ -170,8 +227,11 @@ impl Run<'_> {
         for (amount, fee) in self.on_the_way() {
             text += &format!("\nheld {amount} {fee}");
         }
+        text += &self.show_sends();
+        text += &format!("\nreach {}", if self.direct.off { "off" } else { "on" });
         for (time, incoming, amount, fee) in self.history.list.iter().rev() {
-            text += &format!("\npayment {time} {} {amount} {fee}", if *incoming { "in" } else { "out" });
+            let (kind, fee, more) = if *incoming { ("in", 0, *fee) } else { ("out", *fee, 0) };
+            text += &format!("\npayment {time} {kind} {amount} {fee} {}", more + 1);
         }
         text
     }
@@ -302,26 +362,79 @@ impl Service {
         self.quick(Ask::Find(codes.into())).map(|text| text == "new")
     }
 
+    /// `instant GEBÜHR` oder `chain`, siehe `Run::reach`. Startete die Wallet eben erst, wartet das ein paar Sekunden.
+    pub fn reach(&self, to: &str, amount: u64) -> Reply {
+        let start = Instant::now();
+        loop {
+            let way = self.quick(Ask::Reach(to.into(), amount))?;
+            match way.strip_prefix("soon") {
+                Some(rest) if start.elapsed() > SOON => return Ok(format!("{USE_CHAIN}{rest}")),
+                Some(_) => std::thread::sleep(Duration::from_millis(200)),
+                None => return Ok(way),
+            }
+        }
+    }
+
+    /// Zahlt so viel an eine Adresse, für jede Kennung `tag` nur einmal. `vault`: Das Passwort ist geprüft, und bis zu dieser
+    /// Netzgebühr darf es auch aus dem Tresor gehen. Antwort `paid`, `vault GEBÜHR`, `waits`, `back`, `unclear` oder
+    /// `unknown`. Bei `password` und `fee GEBÜHR` ist nichts bezahlt, und mit derselben Kennung geht es weiter.
+    pub fn send(&self, tag: Tag, to: &str, amount: u64, again: bool, vault: Option<u64>) -> Reply {
+        self.spend(amount, vault.is_some())?;
+        let sent = self.ask(Ask::Send(tag, to.into(), amount, again, vault), direct::PATIENCE + QUICK);
+        if vault.is_none() && matches!(&sent, Ok(Err(_))) || matches!(&sent, Ok(Ok(text)) if text == "password") {
+            self.give_back(amount);
+        }
+        sent.unwrap_or_else(|_| Ok(UNKNOWN.into()))
+    }
+
+    pub fn resend_fee(&self, id: &str) -> Reply {
+        self.quick(Ask::ResendFee(id.into()))
+    }
+
+    pub fn send_again(&self, id: &str, most: u64) -> Reply {
+        self.quick(Ask::SendAgain(id.into(), most))
+    }
+
+    pub fn drop_sending(&self, id: &str) -> Reply {
+        self.quick(Ask::Drop(id.into()))
+    }
+
+    pub fn receive(&self, on: bool) -> Reply {
+        self.quick(Ask::Receiving(on))
+    }
+
+    pub fn front(&self, short: &str) -> Reply {
+        self.quick(Ask::Front(short.into()))
+    }
+
+    /// Ohne Passwort nur bis zur Grenze.
+    fn spend(&self, amount: u64, approved: bool) -> Result<(), String> {
+        let mut free = lock(&self.free);
+        if approved {
+            *free = FREE_SUM;
+        } else if amount > FREE_EACH.min(*free) {
+            return Err("Für diesen Betrag ist das Passwort nötig".into());
+        } else {
+            *free -= amount;
+        }
+        Ok(())
+    }
+
+    fn give_back(&self, amount: u64) {
+        let mut free = lock(&self.free);
+        *free = (*free + amount).min(FREE_SUM);
+    }
+
     /// Bezahlt eine Rechnung über `amount`. `approved`: Das Passwort wurde eben geprüft.
     /// Antwort `paid`, `waits` oder `USE_CHAIN`, dann ist nichts bezahlt.
     pub fn pay(&self, bill: &str, amount: u64, approved: bool) -> Reply {
-        {
-            let mut free = lock(&self.free);
-            if approved {
-                *free = FREE_SUM;
-            } else if amount > FREE_EACH.min(*free) {
-                return Err("Für diesen Betrag ist das Passwort nötig".into());
-            } else {
-                *free -= amount;
-            }
-        }
+        self.spend(amount, approved)?;
         let paid = self.ask(Ask::Pay(bill.into()), PATIENCE);
         // Nur was sicher nicht hinausging, zählt nicht mit.
         if !approved && matches!(&paid, Ok(Err(_))) || !approved && matches!(&paid, Ok(Ok(text)) if text == USE_CHAIN) {
-            let mut free = lock(&self.free);
-            *free = (*free + amount).min(FREE_SUM);
+            self.give_back(amount);
         }
-        paid.unwrap_or_else(|_| Err("Die Zahlung ist noch unterwegs. Bitte nicht noch einmal senden, der Verlauf zeigt, ob sie ankam".into()))
+        paid.unwrap_or_else(|_| Err(words::UNKNOWN.into()))
     }
 }
 
