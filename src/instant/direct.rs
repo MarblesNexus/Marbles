@@ -719,7 +719,11 @@ impl Run<'_> {
             let e = &self.entries[*i];
             e.boxes && e.host == Some(*host) && e.is_ready() && self.can_lock(*i, cost(amount, 1))
         };
-        reach.hosts().iter().find_map(|host| Some(((0..self.entries.len()).find(|i| fits(i, host))?, *host, reach.secret)))
+        let find = |replaced: bool| {
+            let here = |host| (0..self.entries.len()).find(|i| fits(i, host) && self.is_replaced(*i) == replaced);
+            reach.hosts().iter().find_map(|host| Some((here(host)?, *host, reach.secret)))
+        };
+        find(false).or_else(|| find(true))
     }
 
     /// Sofort geht es nicht, und gebunden ist nichts. Also gleich über die Kette, mit Ansage.

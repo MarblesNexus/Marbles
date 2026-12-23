@@ -562,6 +562,55 @@ fn two_apps(name: &str, gifts: &[&str], node: impl Fn(&str) -> Result<(), String
     (homes, host, [a, b], to)
 }
 
+/// Nach diesem Auftrag bezahlt A dreimal, während der alte und der neue Kanal beide offen sind: an die Adresse, auf eine
+/// Rechnung und wieder an die Adresse. `run`: was Marble Run vom Klick an und nach jeder Zahlung zeigt. Alles andere liegt im Tresor.
+fn pay_while_both_are_open(name: &str, order: &str, amounts: [u64; 3], run: [u64; 4]) {
+    let (homes, host, [a, b], to) = two_apps(name, &["40", "40"], |_| Ok(()));
+    let password = hex::encode(PASSWORD);
+    let goal = || <[u64; 2]>::try_from(numbers(&a, "goal ")).unwrap();
+    a.line(order).unwrap().unwrap();
+    let all: u64 = goal().iter().sum();
+    let check = |paid: u64, run: u64| {
+        let [vault, inside] = goal();
+        let near = |a: u64, b: u64| a.abs_diff(b) < MARBLE / 50;
+        assert!(near(inside, run * MARBLE) && near(vault + inside, all - paid * MARBLE), "nach {paid} soll {run}, zeigt {vault} {inside} von {all}");
+    };
+    check(0, run[0]);
+    for _ in 0..30 {
+        if numbers(&a, "instant ")[0] > 20 * MARBLE {
+            break;
+        }
+        mine(&homes, 1);
+    }
+    assert_eq!(numbers(&a, "instant ")[0], (20 + run[0]) * MARBLE, "beide sind offen");
+    let mut paid = 0;
+    for (n, amount) in amounts.into_iter().enumerate() {
+        let order = if n == 1 { format!("pay {} {password}", b.line(&format!("bill {amount}")).unwrap().unwrap()) } else { format!("{} {password}", window(&a, &to, &amount.to_string())) };
+        assert_eq!(a.line(&order).unwrap().unwrap(), "paid");
+        paid += amount;
+        check(paid, run[n + 1]);
+    }
+    mine_until(&homes, "das Ende", || shown(&a)[2] == 0);
+    mine(&homes, 2);
+    check(paid, run[3]);
+    assert_eq!(numbers(&a, "instant ")[0], goal()[1]);
+    drop((a, b));
+    host.quit();
+}
+
+/// Bezahlt wird aus dem neuen Kanal, und Marble Run sinkt sofort. Aus dem alten bezahlt blieb es bis 0.8.4 stehen, und der
+/// Betrag fehlte am Ende im Tresor.
+#[test]
+fn paying_while_loading_lowers_marble_run() {
+    pay_while_both_are_open("sinkt", &load(5 * MARBLE), [10, 2, 1], [25, 15, 13, 12]);
+}
+
+/// Was der neue nicht mehr hergibt, geht weiter sofort aus dem alten.
+#[test]
+fn a_large_payment_still_uses_the_old_channel() {
+    pay_while_both_are_open("reicht", &format!("instant-unload 14 {}", hex::encode(PASSWORD)), [2, 1, 5], [6, 4, 3, 3]);
+}
+
 /// Die Node hängt so lange, dass die App keine Antwort mehr bekommt. Danach drückt der Nutzer im selben Fenster noch einmal.
 fn second_press(again: &str) {
     let gate = Arc::new(Mutex::new(()));

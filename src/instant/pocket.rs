@@ -646,6 +646,17 @@ impl Run<'_> {
         Some(Place { grows: false, last: second.into_iter().max_by_key(|i| self.entries[*i].born), away, print, best: most(0), mine: sides.iter().map(|s| s[0]).sum(), room: most(1), total, born })
     }
 
+    /// Ist für diesen Kanal schon ein neuer offen? Dann schließt er gleich, und bezahlt wird lieber aus dem neuen. Sonst
+    /// bliebe Marble Run stehen, und die Zahlung fehlte am Ende im Tresor.
+    pub(super) fn is_replaced(&self, i: usize) -> bool {
+        let root = &self.entries[self.root_of(i).unwrap_or(i)];
+        let Some(print) = root.print else { return false };
+        // Bei einem Auftrag ersetzt auch ein Kanal zu einem anderen Vermittler den alten.
+        let since = self.pocket.plan.and_then(|p| p.order).map_or(u64::MAX, |o| o.since);
+        let replaces = |e: &Entry| e.born > root.born && (e.print == Some(print) || root.born <= since && e.born > since);
+        self.entries.iter().any(|e| e.is_pocket() && e.is_open() && replaces(e))
+    }
+
     /// Kam so viel an, dass kaum noch etwas passt? Dann bitten wir um einen größeren Platz, statt
     /// alles über die Kette zu tauschen. Ist er da, zieht der alte dorthin um. So wächst ein Laden mit
     /// seinem Umsatz, und sein Geld bleibt sofort verfügbar.

@@ -2,6 +2,13 @@
 
 Alle Versionen laufen im Testnetz. Coins haben keinen Wert.
 
+## 0.8.5
+
+- **Behoben:** Wer beim Aufladen oder Auszahlen sofort bezahlte, sah Marble Run manchmal nicht sinken. Der Betrag ging stattdessen vom Tresor
+  ab. Jetzt zahlt die App zuerst aus dem neuen Platz, sobald er offen ist, und Marble Run sinkt sofort
+- Solange der neue Platz noch nicht offen ist, in etwa die ersten 10 Blöcke, geht es wie bisher vom Tresor ab
+- Nur für Wallets. Nodes und Vermittler mit 0.8.0 oder neuer müssen nichts tun
+
 ## 0.8.4
 
 - **Behoben:** Die Mac-App beendete sich, sobald das Feld zum Aufladen oder Auszahlen zuging, also nach einem Auftrag oder nach „Abbrechen“

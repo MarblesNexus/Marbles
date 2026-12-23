@@ -836,7 +836,7 @@ impl Run<'_> {
                 continue;
             }
             let mut ways: Vec<_> = invoice.hints.iter().flat_map(|h| self.ways(h, &invoice.hash)).collect();
-            ways.sort_by_key(|w| w.hosts);
+            ways.sort_by_cached_key(|w| (w.hosts, self.is_replaced(w.entry)));
             let fresh = |w: &Way| !self.payments[n].tried.contains(&(self.entries[w.entry].secret, w.to.alias)) && self.can_lock(w.entry, cost(invoice.amount, w.hosts));
             // Kam sie nirgends gleich durch, bitten wir den gemeinsamen Vermittler zu warten.
             let shared = |w: &&Way| w.hosts == 1 && invoice.amount <= MAX_PARKED && !self.payments[n].patient && self.can_lock(w.entry, cost(invoice.amount, 1));
